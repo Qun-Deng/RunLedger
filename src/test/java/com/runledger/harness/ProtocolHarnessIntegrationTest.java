@@ -23,6 +23,7 @@ import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -46,8 +47,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 
 /**
@@ -84,6 +88,11 @@ class ProtocolHarnessIntegrationTest {
     @LocalServerPort
     int port;
 
+    @AfterAll
+    static void stopUpstream() {
+        UPSTREAM.close();
+    }
+
     // ---------------------------------------------------------------------------------------
     // C10: differential direct-upstream vs via-gateway SSE fidelity
     // ---------------------------------------------------------------------------------------
@@ -103,7 +112,7 @@ class ProtocolHarnessIntegrationTest {
                 OpenAiMockData.done());
         UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, chunks));
 
-        String requestBody = streamingRequest(model);
+        String requestBody = streamingRequestWithUsage(model);
         HttpResponse direct = post(UPSTREAM.chatCompletionsUrl(), requestBody);
         HttpResponse viaGateway = post(gatewayUrl(), requestBody);
 
@@ -127,6 +136,32 @@ class ProtocolHarnessIntegrationTest {
         assertThat(gatewayAssembler.finishReason()).isEqualTo("tool_calls");
         assertThat(gatewayAssembler.usage()).isEqualTo(new CanonicalUsage(80L, 30L, 110L, 72L, null));
         assertThat(gatewayAssembler.sawDone()).isTrue();
+    }
+
+    @Test
+    void c10InjectsIncludeUsageAndHidesSyntheticUsageChunkWhenClientOmittedIt() throws Exception {
+        String model = "diff-inject-usage";
+        AtomicReference<String> seenUpstreamBody = new AtomicReference<>();
+        UPSTREAM.register(model, (exchange, body, upstream) -> {
+            seenUpstreamBody.set(body);
+            ScriptedUpstream.sendSseChunks(exchange, List.of(
+                    OpenAiMockData.rolePrelude(model),
+                    OpenAiMockData.contentChunk(model, "Hi"),
+                    OpenAiMockData.finishChunk(model, "stop"),
+                    OpenAiMockData.usageChunk(10, 4, 14, null),
+                    OpenAiMockData.done()));
+        });
+
+        HttpResponse viaGateway = post(gatewayUrl(), streamingRequest(model));
+
+        assertThat(viaGateway.status()).isEqualTo(200);
+        assertThat(seenUpstreamBody.get()).contains("\"include_usage\":true");
+
+        List<SseEvent> gatewayEvents = parseSse(viaGateway.body());
+        assertThat(gatewayEvents).noneMatch(event -> !event.isDone() && event.data().contains("\"usage\":"));
+        ChatStreamAssembler assembler = assemble(gatewayEvents);
+        assertThat(assembler.text()).isEqualTo("Hi");
+        assertThat(assembler.sawDone()).isTrue();
     }
 
     @Test
@@ -333,6 +368,82 @@ class ProtocolHarnessIntegrationTest {
     }
 
     @Test
+    void c4PreludeByteLimitIsEnforcedBeforeCommit() throws Exception {
+        String model = "c4-prelude-bytes-limit";
+        String bigRole = "a".repeat(150 * 1024);
+        String bigPrelude = OpenAiMockData.sse(
+                "{\"id\":\"chatcmpl-big\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\""
+                        + model + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"" + bigRole + "\",\"content\":\"\"}}]}");
+        UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, List.of(
+                bigPrelude, bigPrelude, OpenAiMockData.done())));
+
+        HttpResponse response = post(gatewayUrl(), streamingRequest(model));
+
+        assertThat(response.status()).isEqualTo(502);
+        assertThat(response.contentType()).startsWith("application/json");
+        assertThat(response.bodyAsString()).contains("\"code\":\"prelude_limit_exceeded\"");
+    }
+
+    @Test
+    void c4RefusalDeltaCommitsImmediately() throws Exception {
+        String model = "c4-refusal";
+        UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, List.of(
+                OpenAiMockData.rolePrelude(model),
+                OpenAiMockData.refusalChunk(model, "Cannot comply."),
+                OpenAiMockData.finishChunk(model, "stop"),
+                OpenAiMockData.done())));
+
+        HttpResponse response = post(gatewayUrl(), streamingRequest(model));
+
+        assertThat(response.status()).isEqualTo(200);
+        ChatStreamAssembler assembler = assemble(parseSse(response.body()));
+        assertThat(assembler.semanticCommitted()).isTrue();
+        assertThat(assembler.refusal()).isEqualTo("Cannot comply.");
+        assertThat(assembler.sawDone()).isTrue();
+    }
+
+    @Test
+    void c4EmptyContentDoneCommitsAtTerminal() throws Exception {
+        String model = "c4-empty-done";
+        UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, List.of(
+                OpenAiMockData.rolePrelude(model),
+                OpenAiMockData.finishChunk(model, "stop"),
+                OpenAiMockData.done())));
+
+        HttpResponse response = post(gatewayUrl(), streamingRequest(model));
+
+        assertThat(response.status()).isEqualTo(200);
+        List<SseEvent> events = parseSse(response.body());
+        assertThat(events).anyMatch(SseEvent::isDone);
+    }
+
+    @Test
+    void c10bOfficialJavaSdkDoesNotRetryGateway502WithShouldRetryFalse() {
+        String model = "c10b-gateway-502";
+        AtomicInteger upstreamHits = new AtomicInteger();
+        UPSTREAM.register(model, (exchange, body, upstream) -> {
+            upstreamHits.incrementAndGet();
+            ScriptedUpstream.sendJson(exchange, 500, "{\"error\":{\"message\":\"upstream boom\"}}");
+        });
+
+        OpenAIClient clientWithDefaultRetries = OpenAIOkHttpClient.builder()
+                .apiKey("test-key")
+                .baseUrl("http://127.0.0.1:" + port + "/v1")
+                .maxRetries(2)
+                .timeout(Duration.ofSeconds(10))
+                .build();
+
+        assertThatThrownBy(() -> clientWithDefaultRetries.chat().completions().create(
+                ChatCompletionCreateParams.builder()
+                        .model(model)
+                        .addUserMessage("fail once")
+                        .build()))
+                .isInstanceOf(RuntimeException.class);
+
+        assertThat(upstreamHits.get()).isEqualTo(1);
+    }
+
+    @Test
     void c4PostCommitInterruptionEmitsErrorChunkAndNoDone() throws Exception {
         String model = "c4-postcommit-eof";
         UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, List.of(
@@ -371,6 +482,12 @@ class ProtocolHarnessIntegrationTest {
     private static String streamingRequest(String model) {
         return """
                 {"model":"%s","stream":true,"messages":[{"role":"user","content":"hello"}]}
+                """.formatted(model);
+    }
+
+    private static String streamingRequestWithUsage(String model) {
+        return """
+                {"model":"%s","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}]}
                 """.formatted(model);
     }
 

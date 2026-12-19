@@ -40,6 +40,12 @@ public final class OpenAiMockData {
         return sse(chunkJson(model, delta, null));
     }
 
+    public static String refusalChunk(String model, String refusal) {
+        Map<String, Object> delta = new LinkedHashMap<>();
+        delta.put("refusal", refusal);
+        return sse(chunkJson(model, delta, null));
+    }
+
     public static String toolCallStartChunk(String model, int index, String id, String name, String argumentsFragment) {
         Map<String, Object> function = new LinkedHashMap<>();
         function.put("name", name);

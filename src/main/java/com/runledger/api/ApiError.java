@@ -48,6 +48,16 @@ public record ApiError(
                 "upstream_error", null, false, null);
     }
 
+    public static ApiError payloadTooLarge(String message) {
+        return new ApiError(413, "request_too_large", message, "invalid_request_error", null, false, null);
+    }
+
+    public static ApiError upstreamResponseTooLarge() {
+        return new ApiError(502, "upstream_response_too_large",
+                "Upstream non-streaming response exceeded the configured size bound",
+                "upstream_error", null, false, null);
+    }
+
     /** Same-key request whose Step is still in progress: retryable with the same key. */
     public static ApiError stepInProgress(long retryAfterSeconds) {
         return new ApiError(409, "step_in_progress",

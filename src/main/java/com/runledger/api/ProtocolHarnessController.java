@@ -26,6 +26,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -47,6 +48,8 @@ public class ProtocolHarnessController {
     private static final Logger log = LoggerFactory.getLogger(ProtocolHarnessController.class);
 
     private static final MediaType JSON = MediaType.parse("application/json");
+    private static final int MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_NON_STREAM_RESPONSE_BYTES = 16 * 1024 * 1024;
     private static final int MAX_PRELUDE_EVENTS = 64;
     private static final int MAX_PRELUDE_BYTES = 256 * 1024;
     private static final int READ_BUFFER_BYTES = 8192;
@@ -74,6 +77,11 @@ public class ProtocolHarnessController {
     public void chatCompletions(@RequestBody(required = false) byte[] body,
                                 HttpServletRequest request,
                                 HttpServletResponse response) {
+        if (body != null && body.length > MAX_REQUEST_BYTES) {
+            writePreCommitError(response, ApiError.payloadTooLarge(
+                    "Request body exceeds " + MAX_REQUEST_BYTES + " bytes"));
+            return;
+        }
         CanonicalChatRequest chat;
         String rawBody;
         try {
@@ -86,16 +94,20 @@ public class ProtocolHarnessController {
 
         Request upstreamRequest = buildUpstreamRequest(chat, request, rawBody);
         if (chat.stream()) {
-            handleStreaming(upstreamRequest, response);
+            handleStreaming(chat, upstreamRequest, response);
         } else {
             handleNonStreaming(upstreamRequest, response);
         }
     }
 
     private Request buildUpstreamRequest(CanonicalChatRequest chat, HttpServletRequest incoming, String rawBody) {
+        String upstreamBody = rawBody;
+        if (chat.stream() && !chat.clientRequestedIncludeUsage()) {
+            upstreamBody = injectIncludeUsage(chat.raw());
+        }
         Request.Builder builder = new Request.Builder()
                 .url(upstreamChatCompletionsUrl)
-                .post(okhttp3.RequestBody.create(rawBody, JSON))
+                .post(okhttp3.RequestBody.create(upstreamBody, JSON))
                 .header("Accept", chat.stream() ? "text/event-stream" : "application/json");
         String authorization = incoming.getHeader("Authorization");
         if (authorization != null && !authorization.isBlank()) {
@@ -104,31 +116,68 @@ public class ProtocolHarnessController {
         return builder.build();
     }
 
+    private static String injectIncludeUsage(Map<String, Object> raw) {
+        Map<String, Object> copy = new LinkedHashMap<>(raw);
+        Map<String, Object> existingOptions = CanonicalJson.map(copy.get("stream_options"));
+        Map<String, Object> options = existingOptions == null
+                ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(existingOptions);
+        options.put("include_usage", true);
+        copy.put("stream_options", options);
+        return CanonicalJson.write(copy);
+    }
+
     private void handleNonStreaming(Request upstreamRequest, HttpServletResponse response) {
-        try (Response upstream = upstreamClient.newCall(upstreamRequest).execute()) {
+        Call call = upstreamClient.newCall(upstreamRequest);
+        try (Response upstream = call.execute()) {
             if (!upstream.isSuccessful() || upstream.body() == null) {
                 writePreCommitError(response, ApiError.upstreamError(upstream.code(),
                         "Upstream chat completion failed"));
                 return;
             }
-            byte[] bytes = upstream.body().bytes();
+            byte[] bytes = readBounded(upstream.body().source(), MAX_NON_STREAM_RESPONSE_BYTES);
+            if (bytes == null) {
+                call.cancel();
+                writePreCommitError(response, ApiError.upstreamResponseTooLarge());
+                return;
+            }
             response.setStatus(upstream.code());
             String contentType = upstream.header("Content-Type");
             if (contentType != null) {
                 response.setContentType(contentType);
             }
             response.setContentLength(bytes.length);
-            response.getOutputStream().write(bytes);
-            response.flushBuffer();
+            try {
+                response.getOutputStream().write(bytes);
+                response.flushBuffer();
+            } catch (IOException clientGone) {
+                log.debug("Client disconnected while writing non-streaming response");
+            }
         } catch (IOException e) {
             writePreCommitError(response, ApiError.upstreamUnavailable("Upstream request failed before commit"));
         }
     }
 
-    private void handleStreaming(Request upstreamRequest, HttpServletResponse response) {
+    private static byte[] readBounded(BufferedSource source, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 8192));
+        byte[] buf = new byte[READ_BUFFER_BYTES];
+        int total = 0;
+        int read;
+        while ((read = source.read(buf, 0, buf.length)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                return null;
+            }
+            out.write(buf, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private void handleStreaming(CanonicalChatRequest chat, Request upstreamRequest, HttpServletResponse response) {
         Call call = upstreamClient.newCall(upstreamRequest);
         Response upstream = null;
         boolean committed = false;
+        boolean clientDisconnected = false;
         List<SseEvent> prelude = new ArrayList<>();
         int preludeBytes = 0;
 
@@ -156,7 +205,9 @@ public class ProtocolHarnessController {
                     events = parser.feed(buffer, 0, read);
                 } catch (SseLimitException e) {
                     call.cancel();
-                    failOrError(response, committed, "sse_limit_exceeded", e.getMessage());
+                    if (!clientDisconnected) {
+                        failOrError(response, committed, "sse_limit_exceeded", e.getMessage());
+                    }
                     return;
                 }
 
@@ -168,7 +219,7 @@ public class ProtocolHarnessController {
                             commitStreaming(response, prelude);
                             committed = true;
                             prelude.clear();
-                        } else {
+                        } else if (!clientDisconnected) {
                             writeEvent(response, event);
                         }
                         done = true;
@@ -179,15 +230,24 @@ public class ProtocolHarnessController {
                     try {
                         chunk = chunkParser.parse(event.data());
                     } catch (ProtocolValidationException e) {
-                        if (committed) {
-                            writeStreamError(response, e.code(), "Upstream stream error after commit");
-                        } else {
-                            writePreCommitError(response, ApiError.upstreamIncomplete(
-                                    "Malformed upstream SSE data before commit"));
+                        call.cancel();
+                        if (!clientDisconnected) {
+                            if (committed) {
+                                writeStreamError(response, e.code(), "Upstream stream error after commit");
+                            } else {
+                                writePreCommitError(response, ApiError.upstreamIncomplete(
+                                        "Malformed upstream SSE data before commit"));
+                            }
                         }
                         return;
                     }
                     assembler.accept(chunk);
+
+                    if (!chat.clientRequestedIncludeUsage() && isSyntheticUsageOnlyChunk(chunk)) {
+                        // Gateway injected include_usage for accounting; hide the synthetic chunk from clients
+                        // that did not ask for stream_options.include_usage.
+                        continue;
+                    }
 
                     if (!committed) {
                         prelude.add(event);
@@ -202,7 +262,7 @@ public class ProtocolHarnessController {
                             writePreCommitError(response, ApiError.preludeLimitExceeded());
                             return;
                         }
-                    } else {
+                    } else if (!clientDisconnected) {
                         writeEvent(response, event);
                     }
                 }
@@ -216,15 +276,23 @@ public class ProtocolHarnessController {
                         "Upstream ended before the first semantic event"));
                 return;
             }
-            if (!assembler.terminalModeSatisfied(TerminalMode.REQUIRE_DONE)) {
+            if (!clientDisconnected && !assembler.terminalModeSatisfied(TerminalMode.REQUIRE_DONE)) {
                 writeStreamError(response, "upstream_interrupted",
                         "Upstream ended without [DONE]; the stream is incomplete");
             }
+        } catch (ClientWriteException e) {
+            // Strictly distinct from upstream read failures: do not send a stream error or misclassify
+            // client disconnects as upstream_interrupted. M1 harness cancels upstream; M2/M3 applies
+            // ADR-0004 detached continue semantics.
+            clientDisconnected = true;
+            call.cancel();
+            log.debug("Client disconnected while writing streaming response");
         } catch (IOException e) {
+            call.cancel();
             if (!committed) {
                 writePreCommitError(response, ApiError.upstreamUnavailable(
                         "Upstream connection failed before commit"));
-            } else {
+            } else if (!clientDisconnected) {
                 writeStreamError(response, "upstream_interrupted",
                         "Upstream stream interrupted after commit");
             }
@@ -233,6 +301,10 @@ public class ProtocolHarnessController {
                 upstream.close();
             }
         }
+    }
+
+    private static boolean isSyntheticUsageOnlyChunk(CanonicalChatChunk chunk) {
+        return chunk.usagePresent() && chunk.choices().isEmpty();
     }
 
     private void failOrError(HttpServletResponse response, boolean committed, String code, String message) {
@@ -254,20 +326,35 @@ public class ProtocolHarnessController {
         ErrorResponses.write(response, error);
     }
 
-    private static void commitStreaming(HttpServletResponse response, List<SseEvent> events) throws IOException {
-        response.setStatus(200);
-        response.setContentType("text/event-stream; charset=UTF-8");
-        response.setHeader("Cache-Control", "no-cache");
-        response.setHeader("X-Accel-Buffering", "no");
-        for (SseEvent event : events) {
-            writeEvent(response, event);
+    private static void commitStreaming(HttpServletResponse response, List<SseEvent> events)
+            throws ClientWriteException {
+        try {
+            response.setStatus(200);
+            response.setContentType("text/event-stream; charset=UTF-8");
+            response.setHeader("Cache-Control", "no-cache");
+            response.setHeader("X-Accel-Buffering", "no");
+            for (SseEvent event : events) {
+                response.getOutputStream().write(event.toWire().getBytes(StandardCharsets.UTF_8));
+            }
+            response.flushBuffer();
+        } catch (IOException e) {
+            throw new ClientWriteException(e);
         }
-        response.flushBuffer();
     }
 
-    private static void writeEvent(HttpServletResponse response, SseEvent event) throws IOException {
-        response.getOutputStream().write(event.toWire().getBytes(StandardCharsets.UTF_8));
-        response.flushBuffer();
+    private static void writeEvent(HttpServletResponse response, SseEvent event) throws ClientWriteException {
+        try {
+            response.getOutputStream().write(event.toWire().getBytes(StandardCharsets.UTF_8));
+            response.flushBuffer();
+        } catch (IOException e) {
+            throw new ClientWriteException(e);
+        }
+    }
+
+    private static final class ClientWriteException extends Exception {
+        ClientWriteException(IOException cause) {
+            super(cause);
+        }
     }
 
     private static void writeStreamError(HttpServletResponse response, String code, String message) {
