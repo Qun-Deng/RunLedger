@@ -1,0 +1,16 @@
+# Maven / build output
+target/
+*.class
+
+# Project-local Maven cache (wrapper distribution + downloaded dependencies)
+.m2/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Local logs / OS
+*.log
+.DS_Store
+Thumbs.db
