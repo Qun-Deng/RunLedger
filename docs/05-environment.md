@@ -11,9 +11,10 @@
 | **Maven Wrapper** | 项目根 `mvnw.cmd` / `mvnw`；Maven **3.10.2** | 由 `.mvn/wrapper/maven-wrapper.properties` 固定；`.mvn/maven.config` 把本地仓库固定到项目内 `.m2/repository` |
 | Maven Wrapper 分发缓存 | `.m2/wrapper/dists/apache-maven-3.10.2/...` | 已移入项目目录，wrapper 无需重新下载 Maven |
 | **Docker Desktop** | 29.5.2（daemon 已启动） | `scripts/start-deps.ps1` 会在 daemon 未运行时尝试自动启动 Docker Desktop |
+| **Docker API 桥接** | 容器 `runledger-docker-proxy`（`alpine/socat`），仅绑定 `127.0.0.1:2375` | **Testcontainers 2.0.5 在 Windows 上硬编码寻找 `docker_engine` 管道，无法识别 Docker Desktop 29 的 `dockerDesktopLinuxEngine`**；此容器把 `/var/run/docker.sock` 桥接到本地 TCP。仅限 localhost 开发用，不要暴露到外网。`env.ps1` 在未设置 `DOCKER_HOST` 时使用该地址 |
 | **PostgreSQL 16** | Docker 容器 `runledger-pg16`（`postgres:16-alpine`，PostgreSQL 16.16） | `localhost:55432`；卷 `runledger_pgdata`；`--restart unless-stopped` |
 | 数据库 | `runledger` / 用户 `runledger` / 密码 `runledger` | **仅本地开发**，不要复用到任何共享环境 |
-| M0 Schema | 已应用（原子事务执行） | 17 张表 + 3 个触发器函数（5 个 trigger 事件）；DDL 见 `migrations/0001_init.sql` |
+| M0 Schema / Flyway | 应用已通过 Flyway 执行 `V1__init.sql` | 17 张应用表 + `flyway_schema_history`；M0 独立 SQL 见 `migrations/0001_init.sql` |
 | Maven Central | 可达（wrapper 及依赖下载已验证） | 首次拉依赖可能较慢 |
 | 本机 psql | 未安装 | 通过 `docker exec -it runledger-pg16 psql -U runledger -d runledger` 使用容器内 psql |
 
@@ -29,7 +30,7 @@
 # 若执行策略阻止 .ps1，先用 Bypass 启动一个会话，或仅对当前进程放行：
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
-# 启动 Docker Desktop（如未运行）、启动/创建 runledger-pg16 容器；
+# 启动 Docker Desktop（如未运行）、启动/创建 runledger-pg16 容器与 runledger-docker-proxy 桥接；
 # 若空库，则原子应用 migrations/0001_init.sql
 .\scripts\start-deps.ps1 -Migrate
 
@@ -58,6 +59,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -Command ". .\scripts\
 
 - `JAVA_HOME` / `PATH`：优先 JDK 25；找不到时 fallback 到 JDK 27/21 并给出警告；
 - `MAVEN_USER_HOME=<repo>\.m2`（Maven Wrapper 分发缓存也落在项目内）；
+- `DOCKER_HOST=tcp://127.0.0.1:2375`（仅当调用环境尚未设置 `DOCKER_HOST` 时；供 Testcontainers 与 Docker CLI 走本地桥接）；
 - `SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:55432/runledger`、`SPRING_DATASOURCE_USERNAME=runledger`、`SPRING_DATASOURCE_PASSWORD=runledger`；
 - `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD` 与 `RL_DB_*`。
 
@@ -89,7 +91,7 @@ JDBC URL（已写入环境变量）：
 jdbc:postgresql://localhost:55432/runledger
 ```
 
-## 3. 已验证的 M0 Schema 行为
+## 3. M0 Schema 行为与 M1 验证
 
 1. **迁移可原子执行**：空 schema 下 `psql -v ON_ERROR_STOP=1 -1 -f migrations/0001_init.sql` 成功；得到 17 张表。
 2. **10 项负向冒烟测试全部按预期失败**（用最小夹具验证后已清空夹具，数据库现在是干净 schema + 空表）：
@@ -103,18 +105,20 @@ jdbc:postgresql://localhost:55432/runledger
    - `loop_blocked_at` 非空但 `loop_suspected_at` 为空 → CHECK 拒绝；
    - capture 密文超过 4 MiB + 64 B → CHECK 拒绝；
    - `state='in_progress'` 但 `completed_at` 非空 → CHECK 拒绝。
-3. 当前库是干净状态，M1 的 Flyway/Testcontainers 可以直接使用；**尚无 `pom.xml`/Java 源码**（M1 下一步创建）。
+3. 本地 dev 库是干净迁移状态；M1 集成测试使用独立 Testcontainers `postgres:16-alpine` 实例，不污染 dev 数据。
 
-### 3.1 额外构建验证（临时工程，已删除）
+### 3.1 M1 已实现并验证（2026-12-19）
 
-用同一个 JDK 25 + Maven 3.10.2，在临时目录 `.envcheck` 中构建了一个最小 **Spring Boot 4.2.0**（`spring-boot-starter-web`）应用：
+M1 工程已落地（`Spring Boot 4.2.0` / Java 25 / Maven Wrapper 3.10.2），并完成以下实跑验证：
 
-- `mvnw.cmd -B -ntp -DskipTests package` 成功（约 32.8s，依赖下载后）；
-- 编译：`javac [debug parameters release 25]`；
-- `spring-boot:4.2.0:repackage` 生成可执行 jar；
-- 临时目录随后删除；依赖缓存在项目 `.m2/repository`（约 89 MB，已在 `.gitignore`）。
+- `mvnw.cmd -B -ntp clean test`：**38 tests，0 failures / 0 errors**（Flyway 2、ErrorResponses 3、C10b SDK 4、协议内核 9、SSE 单元 10、SSE jqwik 1、真实 Tomcat harness + C4 探针 9）。
+- Spring Boot/Tomcat 在随机端口真实启动；**Flyway** 将 `V1__init.sql` 应用到 Testcontainers PostgreSQL 16（17 张应用表 + Flyway 历史表）。
+- **C4 延迟提交探针**：裸 socket 证明首个语义事件前网关没有发出任何 HTTP 字节；上游 prelude 后 EOF → 502 JSON；prelude 事件数超过 64 上限 → 502 `prelude_limit_exceeded`；提交后 EOF → 200 SSE + 流内错误且无 `[DONE]`。
+- **C10 差分**：直连上游与经网关的 SSE 事件 data 序列逐条一致；文本、reasoning、tool_calls（含分片 arguments）、finish_reason、usage 重建一致。
+- **OpenAI Java SDK 5.10.0** 经真实 harness 完成 non-stream、stream、工具调用；C10b 验证 SDK 默认重试 409、遵循 `x-should-retry: false/true`、402 不重试（含“裸 409 会被重试”的负向对照）。
+- Harness 默认关闭（`runledger.m1.protocol-harness.enabled=false`）；当前测试通过属性开启，数据面完整鉴权/账本接入属于 M2/M3。
 
-未验证项（留到 M1）：Spring Boot 应用启动与虚拟线程配置、Spring MVC/Tomcat 的延迟提交行为（C4）、Testcontainers 拉镜像并启动、Flyway 执行 `V1__init.sql`、OpenAI Java SDK 5.x 的 C10b 测试。
+> 说明：Testcontainers 2.0.5 在 Windows 的 Npipe 探测与 Docker Desktop 29 的 `dockerDesktopLinuxEngine` 不兼容；`runledger-docker-proxy` 本地桥接是已采用的 workaround。真实 Linux/CI 环境仍可直接使用原生 Docker socket，届时无需设置 `DOCKER_HOST`。
 
 ## 4. 常用维护命令
 
@@ -142,6 +146,7 @@ docker volume rm runledger_pgdata
 - **沙箱**：某些 agent 沙箱无法访问 Docker 命名管道；`check-env.ps1`/`start-deps.ps1` 需在普通用户 PowerShell 或带 Docker 访问权限的 shell 中运行。本文档中的验证是在有 Docker 访问权限下执行的。
 - **Maven 仓库**：`.mvn/maven.config` 将 `maven.repo.local` 设为相对路径 `.m2/repository`，所以请在项目根目录运行 `mvnw`；`.m2/` 已在 `.gitignore` 中。
 - **Maven Wrapper**：`MAVEN_USER_HOME` 指向项目 `.m2`，wrapper 分发包已在其中；如果删除了 `.m2/wrapper`，wrapper 会从 Maven Central 重新下载（已验证网络可达）。
-- **Docker 自动启动**：没有修改 Docker Desktop 的全局 AutoStart 设置；但容器设置了 `--restart unless-stopped`。机器重启后若 daemon 未运行，执行一次 `start-deps.ps1` 即可。
+- **Docker 自动启动**：没有修改 Docker Desktop 的全局 AutoStart 设置；但容器设置了 `--restart unless-stopped`。机器重启后若 daemon 未运行，执行一次 `start-deps.ps1` 即可；该脚本也会恢复 `runledger-docker-proxy`。Docker Desktop 可能在一段时间空闲后退出，若 `mvnw test` 报 Testcontainers 找不到 Docker，先运行 `start-deps.ps1` 并重新 dot-source `env.ps1`。
+- **Testcontainers 运行方式**：需要先运行 `scripts/start-deps.ps1`（启动桥接容器），再在已加载 `env.ps1` 的 shell 中运行 `.\mvnw.cmd test`，否则测试 JVM 拿不到 `DOCKER_HOST=tcp://127.0.0.1:2375`。
 - **JDK 选择**：JDK 27 在本机已安装且晚于 25，但 ADR-0011 目标是 25 LTS；如果安装/配置 JDK 25 后仍显示别的版本，先执行 `. .\scripts\env.ps1` 再运行命令（新开的终端也要重新 dot-source）。
-- **M0 DDL 不是最终迁移工具**：M1 会把它纳入 Flyway `V1__init.sql`；M0 的独立 SQL 保留为契约快照。
+- **M0 DDL 与 Flyway**：M1 已将 M0 DDL 原样纳入 `src/main/resources/db/migration/V1__init.sql`；`migrations/0001_init.sql` 保留为 M0 契约快照，后续 schema 变更必须新增 Flyway 版本迁移，不要修改已应用迁移。

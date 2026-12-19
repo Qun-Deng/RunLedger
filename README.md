@@ -88,16 +88,25 @@
 - **显式放宽而非静默降级**：输出上限策略默认 2048/上限 8192；只有 opt-in `allow_output_clamp` 才按剩余额度降低输出上限并加头；保守预留的利用率代价在 ADR 中量化，不静默破坏硬上限。
 - **Runaway Loop Signal（启发式）**：精确重复 tool_calls 指纹检测，默认 `warn`、`block` opt-in；不是硬保证，不替代预算/步数/截止时间。
 
-## 下一步（M0 已落盘，准备进 M1）
+## M1 已完成（协议内核 + 延迟提交探针），下一步 M2
 
-**M0 已落盘，环境已配置并验证**：
-- [docs/adr/0001–0011](docs/adr/README.md) + [migrations/0001_init.sql](migrations/0001_init.sql)，并按 Java 方案补齐 [ADR-0011](docs/adr/0011-java-runtime-and-web-stack.md)（Java 25 LTS + Spring Boot 4.2 + 虚拟线程 + 原生 Servlet 延迟提交 + JdbcClient/Flyway + OkHttp）。
-- 本机已安装 **JDK 25 LTS**（`C:\Users\29146\.jdks\temurin-25.0.5.1`）、项目 **Maven Wrapper（Maven 3.10.2）**，Docker Desktop 已启动，**PostgreSQL 16.16** 容器 `runledger-pg16` 运行在 `localhost:55432`（库/用户/密码均为 `runledger`，仅 dev）。
-- M0 DDL 已在 PG 16.16 上以单事务执行成功（17 张表）；10 项负向冒烟（账户 epoch 触发器、ledger append-only、活跃 Attempt 唯一/租约、capture 上限、run-scoped key 权限等）全部按预期拒绝；数据库现为干净 schema。操作与排障见 [docs/05-environment.md](docs/05-environment.md)。
-- 已用 JDK 25 + Maven Wrapper 在临时目录成功构建最小 Spring Boot 4.2.0 Web 应用（`javac --release 25`、可执行 jar repackage 成功；临时工程已删除）。
-- 当前**尚未创建正式 `pom.xml` 与 Java 源码**（M1 下一步）；`scripts/env.ps1`、`scripts/start-deps.ps1`、`scripts/check-env.ps1` 已可用。
+**M0 已完成**：ADRs 0001–0011、`migrations/0001_init.sql`、PostgreSQL 16 容器与 Maven/JDK 环境均已配置并验证；细节见 [docs/05-environment.md](docs/05-environment.md)。
 
-1. **M1**：初始化 **Maven + Spring Boot 4.2.x（Java 25；JDK 21 可作为临时构建目标但需记录 pinning 限制）** 工程；canonical protocol + `openai_chat_v1` profile + 抗任意字节切分的 SSE/`tool_calls` 解析器 + scriptable mock provider + 差分/golden 测试（C9/C10）；先验证 **Spring MVC/Tomcat 在首个语义事件前不提交 200**（不满足则按 ADR-0011 退到原生 Servlet/Jetty handler）；C10b 主测 OpenAI Java SDK 5.x 的 `x-should-retry` 契约，Python/TS SDK 作为可选对照。
-2. **M2**：Flyway 执行 `V1__init.sql`（来自 M0 DDL）；PostgreSQL 逐账户账本、Run/Step/Attempt、账户 epoch 绑定、`JdbcClient` 幂等快速路径、重试认领、capture 独立连接池回放、输出 clamp；以 C1/C1b/C3/C6b/C8 为门槛。
-3. **M3**：原生 `HttpServletResponse` 延迟提交、OkHttp 取消句柄、failover、不完整 usage 暂估、租约、`unknown_hold`、`resolve_unknown`、Sweeper、Run cancel（专用平台线程 LISTEN/NOTIFY + 1s 兜底）、断连 continue/孤儿流限流；以 C2/C4/C5/C6/C7 为门槛。
-4. **M4**：Run pin/工具 hash、Runaway Loop Signal（跨步置位/阻断）、Micrometer/OTel、Admin/trust model、Docker Compose、CI、故障注入（含 JVM kill/暂停）、循环 Agent 演示与基础基准（报告 RSS/GC pause/尾延迟）；C11/C11b/C12 通过后再考虑 v1.1。
+**M1 已实现并验证（2026-12-19；分支 `feature/m1-protocol-kernel`，tag `m1-protocol-kernel`）**：
+
+- Maven/Spring Boot **4.2.0** / Java 25 工程；**Flyway** 将 M0 DDL 作为 `V1__init.sql` 应用（Testcontainers PostgreSQL 16 上 17 张应用表）。
+- 协议内核：`CanonicalChatRequest`、`CanonicalChatChunk`、`CanonicalUsage`、`TerminalMode`、`OpenAiChatChunkParser`、`ChatStreamAssembler` 与 canonical JSON/hash 工具（`com.runledger.protocol`）。
+- SSE 增量字节解析器（`com.runledger.protocol.sse.SseParser`）：任意字节/UTF-8/CRLF 切分、multi-line data、注释、BOM、大小上限；C9 单元 + jqwik 属性测试通过。
+- 错误契约：`ApiError` / `ErrorResponses` 输出稳定 JSON 与 `x-should-retry` / `Retry-After`；C10b 用 **OpenAI Java SDK 5.10.0** 证明终态 409 只发 1 次、裸 409 默认重试（负向对照）、`x-should-retry:true` 会重试、402 不重试。
+- 测试用 OpenAI Chat **protocol harness**（`ProtocolHarnessController`，仅 `runledger.m1.protocol-harness.enabled=true` 时开启，无鉴权、非生产端点）与独立的 `ScriptedUpstream`（JDK HttpServer，按 model 切场景）。
+- **C4 前置验证通过**：真实 Spring Boot/Tomcat + 裸 socket 证明首个语义事件前没有任何 HTTP 响应字节；prelude 后 EOF 返回 502 JSON；提交后 EOF 返回 200 SSE + 流内错误且无 `[DONE]`。ADR-0011 的“Spring MVC + 原生 `HttpServletResponse`”路线无需降级到 Jetty。
+- **C10 差分 / SDK**：直连上游与经网关的 SSE data 序列逐条一致；文本、reasoning、tool_calls（分片 arguments）、finish_reason、usage 重建一致；OpenAI Java SDK 经真实 harness 跑通 non-stream、stream、tool calls。
+- 全量测试：**`./mvnw.cmd clean test` → 38 tests，0 failures / 0 errors**（含 2 个 Testcontainers 集成测试类；需先 `.\scripts\start-deps.ps1` 并 `. .\scripts\env.ps1`）。
+- 说明：C4 的“提交前透明 failover / 提交后无终态 EOF”完整场景仍需 M2/M3 的账本、路由与租约；M1 验证的是协议层提交点行为。Harness 不是最终生产入口，M2/M3 会替换为带 Run/账本/鉴权的控制器。
+
+### 下一步（M2）
+
+1. Run/Step/Attempt 持久化与状态机、账户 epoch 绑定；`JdbcClient` + Flyway 真实表访问。
+2. 逐账户 `reserve-if-fits`、幂等快速路径、`retryable_failed` 原子认领、结算与输出 clamp。
+3. 账本幂等键、逐账户重建对账、并发/崩溃/属性测试（C1/C1b/C2/C3/C8）；capture 加密回放与独立连接池（C6b）。
+4. 所有 M2 行为跑在真实控制器路径上，harness 保持测试/演示用途。
