@@ -237,7 +237,8 @@ public class ProtocolHarnessController {
 
     private void failOrError(HttpServletResponse response, boolean committed, String code, String message) {
         if (!committed) {
-            writePreCommitError(response, ApiError.upstreamIncomplete(message));
+            writePreCommitError(response, new ApiError(
+                    502, code, message, "upstream_error", null, false, null));
         } else {
             writeStreamError(response, code, message);
         }

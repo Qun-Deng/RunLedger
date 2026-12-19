@@ -316,6 +316,23 @@ class ProtocolHarnessIntegrationTest {
     }
 
     @Test
+    void c4PreludeSizeLimitIsEnforcedBeforeCommit() throws Exception {
+        String model = "c4-prelude-limit";
+        java.util.List<String> chunks = new ArrayList<>();
+        for (int i = 0; i < 70; i++) {
+            chunks.add(OpenAiMockData.rolePrelude(model));
+        }
+        chunks.add(OpenAiMockData.done());
+        UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, chunks));
+
+        HttpResponse response = post(gatewayUrl(), streamingRequest(model));
+
+        assertThat(response.status()).isEqualTo(502);
+        assertThat(response.contentType()).startsWith("application/json");
+        assertThat(response.bodyAsString()).contains("\"code\":\"prelude_limit_exceeded\"");
+    }
+
+    @Test
     void c4PostCommitInterruptionEmitsErrorChunkAndNoDone() throws Exception {
         String model = "c4-postcommit-eof";
         UPSTREAM.register(model, (exchange, body, upstream) -> ScriptedUpstream.sendSseChunks(exchange, List.of(
