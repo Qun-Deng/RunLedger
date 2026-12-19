@@ -1,0 +1,51 @@
+spring:
+  application:
+    name: runledger
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:55432/runledger}
+    username: ${SPRING_DATASOURCE_USERNAME:runledger}
+    password: ${SPRING_DATASOURCE_PASSWORD:runledger}
+    hikari:
+      pool-name: runledger-ledger
+      maximum-pool-size: 8
+      minimum-idle: 1
+      connection-timeout: 3000
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    validate-migration-naming: true
+  jackson:
+    # Jackson 3 defaults are used; do not enable content logging from prompt bodies.
+    serialization:
+      indent-output: false
+
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  tomcat:
+    connection-timeout: 30s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+
+logging:
+  level:
+    root: INFO
+    com.runledger: INFO
+
+runledger:
+  m1:
+    protocol-harness:
+      # Disabled by default. M1 tests/dev use profile + property to expose the
+      # unauthenticated protocol passthrough harness. Not a production endpoint.
+      enabled: ${RUNLEDGER_PROTOCOL_HARNESS_ENABLED:false}
+      upstream-base-url: ${RUNLEDGER_PROTOCOL_HARNESS_UPSTREAM_BASE_URL:http://localhost:9099/v1}
