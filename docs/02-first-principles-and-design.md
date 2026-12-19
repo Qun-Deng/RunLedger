@@ -402,7 +402,7 @@ sequenceDiagram
 
 1. **认证**：`Authorization: Bearer lg_<prefix>_<secret>`；按 prefix 查 Key，常量时间比较 hash；Key 撤销/过期走短缓存 + 失效通知。Admin API 在独立端口。
 2. **Run 检查**：从 DB 读 Run（或短缓存，但状态/预算准入永远以 DB 事务为准）；检查 `active`、deadline、idle TTL、`steps_admitted < max_steps`。
-3. **Step 幂等**：按 `(run_id, idempotency_key)` 做快速读取，**先于预算/步数检查**处理已有 Step（在途 409、成功回放/409、可重试失败走原子认领）；不存在时，新 Step 准入事务第一步唯一插入 Step 作为幂等声明，冲突则回滚后读赢家。
+3. **Step 幂等**：按 `(run_id, idempotency_key)` 做快速读取，**先于预算/步数检查**处理已有 Step（在途 409、成功回放/409、可重试失败走原子认领）；不存在时，新 Step 准入事务先锁 `runs FOR UPDATE`（避免外键锁升级死锁），随后在预算/步数/Loop 检查之前唯一插入 Step 作为幂等声明，冲突则回滚后读赢家。
 4. **路由**：按策略选第一个满足能力/上下文/健康条件的候选；首步在准入事务内用 Run 行锁 + `COALESCE` 固定 pin（并发首步共享同一 pin；若返回已有 pin 则重算价格/预留）；后续取 `runs.pinned_route_id`；若 pin 不健康且策略允许，进入显式回退流程（提交点前更新 pin 并记录事件）。
 5. **价格与上界**：`max_tokens = min(client 值或策略默认, 策略上限)`；token 上界 + 安全边际；缺价/缺 tokenizer 配置则拒绝。
 6. **准入事务**：见 §6.2；同时更新 `runs.steps_admitted` 和 Run 活跃时间。完成即视为 Step 已占用预算名额；响应失败后再结算/释放。
@@ -539,27 +539,26 @@ reserve    = input_res + ceil(out_eff * p_out / 1e6)           # out_eff 通常 
    - 其他终态 → `409 step_terminal_no_retry`。
 3. 若无已有 Step → 执行“新 Step 准入事务”；若在其中发现唯一键冲突（并发首请求），回滚后回到步骤 1 读取赢家创建的 Step，**不返回 402/步数错误**。
 
-**统一加锁顺序（既有行）**：`runs → steps → attempts → budget_accounts（tenant → project → run）`。**会新增 Attempt 的事务**（新 Step 准入、`retryable_failed` 重试认领）必须先锁/更新 Run 行并确认 Run 仍 active 且未过 deadline；结算与 `resolve_unknown` 也先锁 Run 行以保持锁序，但即使 Run 已 cancelled/expired 仍要继续完成（否则挂账无法结清）。cancel/complete 同样通过锁定/条件更新 Run 行改变状态，因此“取消后是否可能再放入一个 Attempt”有唯一的串行化顺序。**唯一例外**：新 Step 事务里“唯一插入 Step 作为幂等声明”是写入一个全新行（不锁既有行，等待它的是同 key 的唯一索引），随后立即锁 Run 行；若等待期间 Run 被取消，后续 `UPDATE runs ... WHERE state='active'` 返回 0，整个事务（含新 Step）回滚。仍对 `40P01`/`40001` 做有限次整事务幂等重试。
+**统一加锁顺序（严格全序，无例外）**：`runs → steps → attempts → budget_accounts（tenant → project → run）`。**会新增 Attempt 的事务**（新 Step 准入、`retryable_failed` 重试认领）必须先锁 Run 行（`SELECT ... FROM runs FOR UPDATE`）再插入/认领 Step 并校验 active / deadline / `loop_blocked_at`（**M2 实测验证**：若先 `INSERT INTO steps` 再锁 `runs`，外键 `steps.run_id REFERENCES runs(id)` 会先持 `FOR KEY SHARE` 再升级 `FOR UPDATE`，在并发 fan-out 下触发真实死锁；改为先锁 Run 行后紧接着唯一插入 Step，既彻底消除死锁，又保留“唯一键冲突优先于步数/预算检查”的语义）。结算与 `resolve_unknown` 也先锁 Run 行以保持锁序，但即使 Run 已 cancelled/expired 仍要继续完成（否则挂账无法结清）。cancel/complete 同样通过锁定/条件更新 Run 行改变状态，因此“取消后是否可能再放入一个 Attempt”有唯一的串行化顺序。仍对 `40P01`/`40001` 做有限次整事务幂等重试。
 
 **新 Step 准入事务（伪 SQL）**：
 
 ```sql
 BEGIN;
--- 1) 幂等声明优先：插入 Step；若 (run_id, idempotency_key) 冲突 ⇒ 立即 ROLLBACK
+-- 1) 先锁 Run 行（严格全序，杜绝外键 FOR KEY SHARE -> FOR UPDATE 锁升级死锁）
+SELECT * FROM runs WHERE id = $run_id FOR UPDATE;
+
+-- 2) 幂等声明优先于步数/预算/Loop 检查：插入 Step；若 (run_id, idempotency_key) 冲突 ⇒ 立即 ROLLBACK
 --    ⇒ 回到幂等快速路径读取赢家（不会先碰到预算/步数错误，也不重复派发）
 INSERT INTO steps (...) VALUES (...);
 
--- 2) 锁 Run 行、占步骤名额、检查状态/截止时间，并原子确定 Run pin（CAS：首次用所选 route，之后返回已有 pin）
+-- 3) 校验 active / deadline / loop_blocked_at / steps_admitted < max_steps，并原子确定 Run pin
 UPDATE runs
 SET steps_admitted = steps_admitted + 1,
     last_active_at = now(),
     pinned_route_id = COALESCE(pinned_route_id, $selected_route_id),
     cache_domain = COALESCE(cache_domain, $selected_cache_domain)
 WHERE id = $run_id
-  AND state = 'active'
-  AND deadline_at > now()
-  AND steps_admitted < max_steps
-  AND loop_blocked_at IS NULL
 RETURNING pinned_route_id, cache_domain, *;
 -- 0 rows ⇒ 回滚并读取原因，返回 409/410（不派发；Step 插入也回滚）
 -- 若原因是 loop_blocked_at 非空 ⇒ 409 run_loop_detected（x-should-retry:false）；不扣预算、不派发

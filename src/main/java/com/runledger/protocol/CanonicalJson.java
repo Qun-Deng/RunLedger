@@ -185,6 +185,20 @@ public final class CanonicalJson {
         }
     }
 
+    public static Long strictLong(Object value, String field) {
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof Number)) {
+            throw new ProtocolValidationException("invalid_request", field + " must be an integer");
+        }
+        try {
+            return longValue(value);
+        } catch (ProtocolValidationException e) {
+            throw new ProtocolValidationException("invalid_request", field + " must be a 64-bit integer");
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public static Map<String, Object> map(Object value) {
         return value instanceof Map<?, ?> m ? (Map<String, Object>) m : null;

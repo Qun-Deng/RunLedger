@@ -14,13 +14,13 @@
 2. **每个参与的有上限账户各自记账**。`ledger_entries` append-only，`UNIQUE(account_id, idempotency_key)`；每次状态转换每个参与账户一条。账户余额（`reserved_micros/spent_micros/unknown_held_micros`）与 ledger 同事务更新。
 3. **准入只对 Run 绑定的有上限账户做同步预留**：顺序固定为 `tenant → project → run`；无上限/未绑定的 Project、Tenant 完全跳过热路径锁与 ledger（见 ADR-0002）。
 4. **加锁规则**：
-   - 会新增 Attempt 的事务必须持有 Run 行锁后才能继续预留/插入 Attempt，并确认 `state='active'`、`deadline_at > now()`、`loop_blocked_at IS NULL`。**唯一前置例外**：新 Step 事务先唯一插入 Step 作为幂等声明（避免两个同 key 请求都通过预算检查），随后立即锁 Run；若等锁期间 Run 被取消/阻断，后续 `UPDATE runs` 0 行，整个事务回滚（Step 与名额一并回滚）。`retryable_failed` 重试认领则先锁 Run，再做 Step CAS。
+   - 会新增 Attempt 的事务必须**先持有 Run 行锁（`SELECT ... FROM runs FOR UPDATE`）**，再执行新 Step 唯一插入、准入校验与账户预留（**M2 实测修订**：原先设想“先 `INSERT INTO steps` 再锁 `runs`”，但在 PostgreSQL 16 并发 fan-out 实测中，`steps.run_id REFERENCES runs(id)` 外键会在 `INSERT` 时对父 `runs` 行加 `FOR KEY SHARE`，随后升级 `FOR UPDATE` 必然触发锁升级死锁；改为先锁 `runs FOR UPDATE` 后再 `INSERT INTO steps` 彻底消除死锁，且 `INSERT INTO steps` 仍排在步数/预算/Loop 校验之前，重复幂等键冲突依然优先回滚并走幂等快速路径，不返回误导性 402/max_steps）。`retryable_failed` 重试认领同样先锁 Run，再做 Step CAS。
    - 结算与 `resolve_unknown` 也先锁 Run 行以保持顺序，但即使 Run 已 cancelled/expired 仍必须完成；它们不要求 active。
    - 统一既有行顺序：`runs → steps → attempts → budget_accounts（tenant → project → run）`；新行插入（Step/Attempt/ledger）不改变既有行锁序。
    - 结算先用 `SELECT ... FOR UPDATE` 锁 Run/Step/Attempt，再按固定顺序更新账户；重试认领锁 Run 后再 CAS Step，随后锁账户、插入新 Attempt。
 5. **reserve-if-fits 用条件 UPDATE** 检查 `limit_micros IS NOT NULL AND spent+reserved+unknown_held+r <= limit_micros`。数据库**不把上限写成 CHECK**：`actual > reserved` 的 overshoot、`incomplete_usage` 保守暂估必须可入账；超出后继续 admission 自然失败，直到余额恢复。
 6. **每个 Step 至多一个活跃 Attempt**：`attempts_one_active_per_step` 部分唯一索引覆盖 `reserved/dispatching/prelude/streaming`；`unknown_hold` 不算活跃，允许失败回退时同 Step 同时有旧挂账与新活跃 Attempt。
-7. **幂等优先**：幂等快速路径先于任何名额/预算检查；新 Step 准入事务第一步唯一插入 Step，冲突回滚后读赢家；重试认领用 `UPDATE steps ... WHERE state='retryable_failed'` 做 CAS，且认领/预留/新 Attempt 在同一事务。
+7. **幂等优先**：幂等快速路径先于任何名额/预算检查；新 Step 准入事务先锁 `runs FOR UPDATE`（避免外键 `FOR KEY SHARE → FOR UPDATE` 锁升级死锁），紧接着在步数/预算/Loop 检查之前唯一插入 Step，冲突回滚后读赢家；重试认领用 `UPDATE steps ... WHERE state='retryable_failed'` 做 CAS，且认领/预留/新 Attempt 在同一事务。
 8. **死锁处理**：对 Postgres `40P01`/`40001` 做有限次整事务幂等重试；业务唯一键保证重放不双账。
 
 ### Ledger entry 语义（逐账户重建的唯一口径）

@@ -88,26 +88,24 @@
 - **显式放宽而非静默降级**：输出上限策略默认 2048/上限 8192；只有 opt-in `allow_output_clamp` 才按剩余额度降低输出上限并加头；保守预留的利用率代价在 ADR 中量化，不静默破坏硬上限。
 - **Runaway Loop Signal（启发式）**：精确重复 tool_calls 指纹检测，默认 `warn`、`block` opt-in；不是硬保证，不替代预算/步数/截止时间。
 
-## M1 已完成（协议内核 + 延迟提交探针），下一步 M2
+## M2 已完成（账本、幂等、Capture、Loop Guard 与受治理网关），下一步 M3
 
 **M0 已完成**：ADRs 0001–0011、`migrations/0001_init.sql`、PostgreSQL 16 容器与 Maven/JDK 环境均已配置并验证；细节见 [docs/05-environment.md](docs/05-environment.md)。
 
-**M1 已实现并验证（2026-12-19；分支 `feature/m1-protocol-kernel`，tag `m1-protocol-kernel`）**：
+**M1 已完成（分支 `feature/m1-protocol-kernel`，tag `m1-protocol-kernel`）**：Maven/Spring Boot **4.2.0** / Java 25 工程、`maven-enforcer-plugin`、Flyway `V1`+`V2`、`openai_chat_v1` 协议内核、SSE 增量状态机解析器（C9）、`x-should-retry` 与 OpenAI Java SDK 5.10.0 契约（C10b）、真实 Tomcat 延迟提交探针与差分测试（C4/C10）。
 
-- Maven/Spring Boot **4.2.0** / Java 25 工程；`maven-enforcer-plugin` 强制 JDK ≥ 25；**Flyway** 应用 `V1__init.sql` + `V2__steps_completed_at_terminal_only.sql`（Testcontainers PostgreSQL 16 上 17 张应用表；`retryable_failed` 视为非终态）。
-- 协议内核：`CanonicalChatRequest`、`CanonicalChatChunk`、`CanonicalUsage`、`TerminalMode`、`OpenAiChatChunkParser`、`ChatStreamAssembler` 与 canonical JSON/hash 工具（`com.runledger.protocol`）；严格校验 stream/stream_options/max_tokens/messages/tools 类型，usage 上界与未声明 usage profile 字段 fail-closed（`unsupported_usage_profile`）。
-- 提交点与工具调用：`content`/`reasoning_content`/`refusal`/`tool_calls` 任一非空即语义提交；`FINISH_REASON_SUFFICIENT` 要求 `CanonicalUsage.isComplete()`；usage-only chunk 隐藏/保留与 `include_usage` 注入已实现。
-- SSE 增量字节解析器（`com.runledger.protocol.sse.SseParser`）：任意字节/UTF-8/CRLF 切分、multi-line data、注释、BOM、事件大小上限（含 event/id 字节）；非法 UTF-8 不抛异常（替换字符）；C9 单元 + jqwik 属性测试通过。
-- 错误契约：`ApiError` / `ErrorResponses` 输出稳定 JSON 与 `x-should-retry` / `Retry-After`；C10b 用 **OpenAI Java SDK 5.10.0** 证明终态 409 只发 1 次、裸 409 默认重试（负向对照）、`x-should-retry:true` 会重试、402 不重试、网关 502 不重试。
-- 测试用 OpenAI Chat **protocol harness**（`ProtocolHarnessController`，仅 `runledger.m1.protocol-harness.enabled=true` 时开启，无鉴权、非生产端点）与独立的 `ScriptedUpstream`（JDK HttpServer，按 model 切场景）；harness 限制请求体 10 MiB/非流式上游响应 16 MiB，区分客户端写断连与上游读失败。
-- **C4 前置验证通过**：真实 Spring Boot/Tomcat + 裸 socket 证明首个语义事件前没有任何 HTTP 响应字节；prelude 事件数/字节数超限 → 502；prelude 后 EOF 返回 502 JSON；空内容 + `[DONE]` 在终态提交；refusal 立即提交；提交后 EOF 返回 200 SSE + 流内错误且无 `[DONE]`。ADR-0011 的“Spring MVC + 原生 `HttpServletResponse`”路线无需降级到 Jetty。
-- **C10 差分 / SDK**：直连上游与经网关的 SSE data 序列逐条一致；文本、reasoning、refusal、tool_calls（分片 arguments）、finish_reason、usage 重建一致；OpenAI Java SDK 经真实 harness 跑通 non-stream、stream、tool calls。
-- 全量测试：**`./mvnw.cmd clean test` → 47 tests，0 failures / 0 errors / 0 skipped**（含 2 个 Testcontainers 集成测试类；需先 `.\scripts\start-deps.ps1` 并 `. .\scripts\env.ps1`）。
-- 说明：C4 的“提交前透明 failover / 提交后无终态 EOF”完整场景仍需 M2/M3 的账本、路由与租约；M1 验证的是协议层提交点行为。Harness 不是最终生产入口，M2/M3 会替换为带 Run/账本/鉴权的控制器。
+**M2 已实现并验证（2026-12-19；分支 `feature/m2-governed-gateway`）**：
 
-### 下一步（M2）
+- **双连接池隔离与安全基础**：`runledger-ledger` 主池（20 连接、短事务）与 `runledger-capture` 独立捕获池（4 连接、500ms 超时、1s 事务上限）；HTTP 层 `MaxRequestSizeFilter`（10 MiB 上限，先于 Spring body 绑定拦截）；Bearer `lg_<prefix>_<secret>` 常量时间哈希认证；AES-256-GCM + AAD 认证加密；`require-production-secrets` fail-closed 保护。
+- **前置租户/项目/Scope 鉴权**：`/v1/chat/completions` 在幂等快速路径与 capture 回放之前强制执行 `verifyRunAccess`（校验 `tenant_id` / `project_id` / `run-scoped key`）；`GET /v1/runs/{id}` 强制 `runs:read`，`cancel` 强制 `runs:cancel`；`max_active_runs` 通过锁 `api_keys` 行消除并发穿透。
+- **真实 BPE 计数与精确 micros 计价（C8 / C1b）**：接入 JTokkit（`max(o200k_base, cl100k_base)` + framing + 5% 余量）确保密集 ASCII/标点/CJK/emoji 不低估输入；精确整数 micros 向上取整支持 `cached` / `cache_write` / `reasoning`；流式与非流式结算统一要求 `usage.isComplete()`（含 `total_tokens`）；出站请求剥离双 `max_tokens`/`max_completion_tokens` 仅下发单一受控上限；支持 opt-in `allow_output_clamp`。
+- **Postgres 三层硬预算账本、幂等与 Loop Guard（C1 / C2 / C3 / C11 / C11b）**：严格全局全序锁 `runs → steps → attempts → budget_accounts(tenant → project → run)`（消除外键 `FOR KEY SHARE → FOR UPDATE` 锁升级死锁）；无上限层级跳过热锁与 ledger + Epoch 轮转隔离；强制 `Idempotency-Key` + 加密有界 Capture 回放；`retryable_failed` 原子认领（含 `unknown_hold` 与输入上限检查）；结算事务内完成 **FR-18 Loop Guard** 指纹评估（`warn`/`block`）；`LedgerReconciler` 逐账户重建误差为 0。
+- **策略超时与租约接线**：按策略配置 OkHttp per-call `readTimeout`（`idle_chunk_timeout`）、`first_semantic_timeout`、`attempt.deadline_at`、状态迁移行计数检查及后台周期续租；`ControlPlaneService` 提供服务层控制面（Admin HTTP/seed 与 M3 Sweeper/多候选 Failover/跨副本 LISTEN 取消/断连 continue 归入 M3）。
+- **全量实跑测试**：**`.\mvnw.cmd -B -ntp clean test` → 72 tests，0 failures / 0 errors / 0 skipped**（JDK 25 + Enforcer + Testcontainers PostgreSQL 16 + 真实 Tomcat + OpenAI Java SDK 5.10.0）。
 
-1. Run/Step/Attempt 持久化与状态机、账户 epoch 绑定；`JdbcClient` + Flyway 真实表访问。
-2. 逐账户 `reserve-if-fits`、幂等快速路径、`retryable_failed` 原子认领、结算与输出 clamp。
-3. 账本幂等键、逐账户重建对账、并发/崩溃/属性测试（C1/C1b/C2/C3/C8）；capture 加密回放与独立连接池（C6b）。
-4. 所有 M2 行为跑在真实控制器路径上，harness 保持测试/演示用途。
+### 下一步（M3）
+
+1. 提交前多候选透明 Failover + `pinned_route_id` 条件切换与事件（`cache_affinity_broken` / `fallback_route_switch` / `pin_race_lost`）。
+2. 活跃 Attempt 崩溃注入恢复与 `advisory lock` 选主 Sweeper（租约过期回收、`resolve_after` 到期 `resolve_unknown`、过期 Run 与过期 Capture 清理）。
+3. 独立平台线程 `PGConnection` `LISTEN/NOTIFY` + 1s 兜底轮询实现多副本 ≤2s 取消传播（C7）。
+4. 客户端断连 `continue` + `detached_stream_limit` 孤儿流信号量限流（C6），以及完整故障注入与 C2/C4/C5/C6/C7 验收。
