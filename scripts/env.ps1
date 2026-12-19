@@ -61,6 +61,12 @@ $env:Path = (Join-Path $jdk.Home 'bin') + ';' + (($env:Path -split ';' | Where-O
 $env:MAVEN_USER_HOME = Join-Path $script:RlRoot '.m2'
 $env:RL_ROOT = $script:RlRoot
 
+# Testcontainers 2.0.5 on Windows cannot see Docker Desktop's dockerDesktopLinuxEngine npipe.
+# scripts/start-deps.ps1 runs a localhost-only socat bridge; use it for Testcontainers/Docker CLI
+# unless the caller already chose a DOCKER_HOST.
+$env:RL_DOCKER_HOST = 'tcp://127.0.0.1:2375'
+if ([string]::IsNullOrWhiteSpace($env:DOCKER_HOST)) { $env:DOCKER_HOST = $env:RL_DOCKER_HOST }
+
 # Dev-only PostgreSQL 16 container (localhost:55432). Never use these credentials outside local dev.
 $env:RL_DB_HOST = 'localhost'
 $env:RL_DB_PORT = '55432'

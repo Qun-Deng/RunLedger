@@ -18,6 +18,12 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $container = 'runledger-pg16'
 $volume = 'runledger_pgdata'
 $port = 55432
+$proxy = 'runledger-docker-proxy'
+$proxyPort = 2375
+
+# This script manages the Docker Desktop instance itself; use the default host context even
+# if the calling shell previously dot-sourced env.ps1 (which points DOCKER_HOST at the bridge).
+Remove-Item Env:DOCKER_HOST -ErrorAction SilentlyContinue
 
 function Test-DockerDaemon {
     try {
@@ -73,6 +79,22 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 if (-not $ready) { throw 'PostgreSQL container is running but not accepting connections.' }
 
+# Testcontainers 2.0.5 looks for npipe:////./pipe/docker_engine, while modern Docker Desktop
+# exposes dockerDesktopLinuxEngine. Bridge the Docker socket to localhost TCP for Tests.
+$proxyExists = (& docker ps -a --filter "name=^/${proxy}$" --format '{{.Names}}' 2>$null | Out-String).Trim()
+if (-not $proxyExists) {
+    Write-Host "Creating local Docker API bridge $proxy on 127.0.0.1:$proxyPort (Testcontainers) ..."
+    & docker run -d --name $proxy --restart unless-stopped -p "127.0.0.1:${proxyPort}:2375" `
+        -v /var/run/docker.sock:/var/run/docker.sock `
+        alpine/socat tcp-listen:2375,fork,reuseaddr unix-connect:/var/run/docker.sock | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to create Docker API bridge container.' }
+} else {
+    $proxyRunning = (& docker ps --filter "name=^/${proxy}$" --format '{{.Names}}' 2>$null | Out-String).Trim()
+    if (-not $proxyRunning) { & docker start $proxy | Out-Null }
+    & docker update --restart unless-stopped $proxy | Out-Null
+}
+Start-Sleep -Milliseconds 500
+
 if ($Migrate) {
     $tableCount = (& docker exec $container psql -U runledger -d runledger -X -Atc "select count(*) from information_schema.tables where table_schema='public';" 2>$null | Out-String).Trim()
     if ($tableCount -eq '0') {
@@ -87,4 +109,5 @@ if ($Migrate) {
 }
 
 Write-Host "PostgreSQL 16 ready at jdbc:postgresql://localhost:$port/runledger (user=runledger, password=runledger; dev only)" -ForegroundColor DarkGreen
+Write-Host "Testcontainers Docker bridge ready at tcp://127.0.0.1:$proxyPort (localhost only)"
 Write-Host "Open a psql shell: docker exec -it $container psql -U runledger -d runledger"
