@@ -1,11 +1,13 @@
 package com.runledger.runtime;
 
+import com.runledger.observability.RunLedgerMetrics;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.postgresql.PGConnection;
 import org.postgresql.PGNotification;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -41,6 +43,7 @@ public class RunCancellationListener {
     private final String password;
     private final JdbcClient jdbc;
     private final InFlightAttemptRegistry registry;
+    private final RunLedgerMetrics metrics;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile Thread listenThread;
@@ -52,16 +55,28 @@ public class RunCancellationListener {
     });
 
     public RunCancellationListener(
+            String jdbcUrl,
+            String username,
+            String password,
+            JdbcClient jdbc,
+            InFlightAttemptRegistry registry) {
+        this(jdbcUrl, username, password, jdbc, registry, null);
+    }
+
+    @Autowired
+    public RunCancellationListener(
             @Value("${spring.datasource.url}") String jdbcUrl,
             @Value("${spring.datasource.username}") String username,
             @Value("${spring.datasource.password}") String password,
             @Qualifier("jdbcClient") JdbcClient jdbc,
-            InFlightAttemptRegistry registry) {
+            InFlightAttemptRegistry registry,
+            RunLedgerMetrics metrics) {
         this.jdbcUrl = jdbcUrl;
         this.username = username;
         this.password = password;
         this.jdbc = jdbc;
         this.registry = registry;
+        this.metrics = metrics;
     }
 
     @PostConstruct
@@ -141,6 +156,9 @@ public class RunCancellationListener {
             UUID runId = UUID.fromString(rawId);
             int cancelled = registry.cancelRunLocally(runId, "run_cancelled");
             if (cancelled > 0) {
+                if (metrics != null) {
+                    metrics.recordCancellation("listen_notify");
+                }
                 log.info("Cancelled {} local in-flight attempt(s) for run {} via LISTEN/NOTIFY", cancelled, runId);
             }
         } catch (IllegalArgumentException ignored) {
@@ -162,7 +180,10 @@ public class RunCancellationListener {
                     .query(UUID.class)
                     .list();
             for (UUID runId : inactive) {
-                registry.cancelRunLocally(runId, "run_cancelled");
+                int cancelled = registry.cancelRunLocally(runId, "run_cancelled");
+                if (cancelled > 0 && metrics != null) {
+                    metrics.recordCancellation("fallback_poll");
+                }
             }
         } catch (Exception e) {
             if (running.get()) {

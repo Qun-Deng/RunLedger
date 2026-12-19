@@ -12,6 +12,7 @@ import com.runledger.ledger.LedgerService.DispatchResult;
 import com.runledger.ledger.LedgerService.FailoverTransitionResult;
 import com.runledger.ledger.LedgerService.IdempotencyLookup;
 import com.runledger.ledger.LedgerService.SettlementResult;
+import com.runledger.observability.RunLedgerMetrics;
 import com.runledger.pricing.PricingEngine;
 import com.runledger.protocol.CanonicalChatChunk;
 import com.runledger.protocol.CanonicalChatRequest;
@@ -31,6 +32,7 @@ import com.runledger.runtime.InFlightAttemptRegistry.AttemptHandle;
 import com.runledger.security.AuthService;
 import com.runledger.security.AuthService.AuthenticatedKey;
 import com.runledger.security.CryptoService;
+import com.runledger.security.OutboundUrlValidator;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -42,6 +44,7 @@ import okhttp3.Response;
 import okio.BufferedSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -104,6 +107,7 @@ public class GovernedChatController {
     private final InFlightAttemptRegistry inFlightRegistry;
     private final CryptoService crypto;
     private final RunLedgerProperties props;
+    private final RunLedgerMetrics metrics;
     private final OkHttpClient upstreamClient;
     private final OpenAiChatChunkParser chunkParser = new OpenAiChatChunkParser();
     private final Semaphore detachedStreamPermits;
@@ -124,7 +128,9 @@ public class GovernedChatController {
             RouteHealthTracker routeHealth,
             InFlightAttemptRegistry inFlightRegistry,
             CryptoService crypto,
-            RunLedgerProperties props) {
+            OutboundUrlValidator urlValidator,
+            RunLedgerProperties props,
+            RunLedgerMetrics metrics) {
         this.authService = authService;
         this.runService = runService;
         this.ledgerService = ledgerService;
@@ -133,8 +139,10 @@ public class GovernedChatController {
         this.inFlightRegistry = inFlightRegistry;
         this.crypto = crypto;
         this.props = props;
+        this.metrics = metrics;
         this.detachedStreamPermits = new Semaphore(Math.max(0, props.getStreaming().getDetachedStreamLimit()));
         this.upstreamClient = new OkHttpClient.Builder()
+                .dns(urlValidator.ssrfSafeDns())
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .connectTimeout(Duration.ofSeconds(3))
@@ -161,6 +169,8 @@ public class GovernedChatController {
     public void chatCompletions(@RequestBody(required = false) byte[] body,
                                 HttpServletRequest request,
                                 HttpServletResponse response) {
+        long requestStartNanos = System.nanoTime();
+        boolean isStreamRequest = false;
         try {
             AuthenticatedKey caller = authService.authenticate(request.getHeader("Authorization"));
             if (!caller.hasScope("chat:invoke")) {
@@ -171,6 +181,7 @@ public class GovernedChatController {
             }
 
             UUID runId = parseRunId(request.getHeader("X-Run-Id"));
+            MDC.put("run_id", runId.toString());
             runService.verifyRunAccess(caller, runId);
 
             String idempotencyKey = request.getHeader("Idempotency-Key");
@@ -189,14 +200,25 @@ public class GovernedChatController {
 
             String rawBody = body == null ? "" : new String(body, StandardCharsets.UTF_8);
             CanonicalChatRequest chat = CanonicalChatRequest.fromRaw(CanonicalJson.parseObject(rawBody));
+            isStreamRequest = chat.stream();
             byte[] requestHmac = crypto.requestHmac(CanonicalJson.canonicalJson(chat.raw()));
             String toolsHash = chat.tools().isEmpty()
                     ? null
                     : CanonicalJson.sha256Hex(CanonicalJson.canonicalJson(chat.tools()));
             int inTokensBound = PricingEngine.estimateInputTokensUpperBound(chat);
 
-            AdmittedAttempt current = resolveOrAdmit(
-                    runId, idempotencyKey, requestHmac, chat, inTokensBound, toolsHash, response);
+            long admitStartNanos = System.nanoTime();
+            AdmittedAttempt current;
+            try {
+                current = resolveOrAdmit(
+                        runId, idempotencyKey, requestHmac, chat, inTokensBound, toolsHash, response);
+                if (current != null) {
+                    metrics.recordAdmission(true, "ok", System.nanoTime() - admitStartNanos);
+                }
+            } catch (LedgerException admitErr) {
+                metrics.recordAdmission(false, admitErr.apiError().code(), System.nanoTime() - admitStartNanos);
+                throw admitErr;
+            }
             if (current == null) {
                 return; // Replay or 409 already written.
             }
@@ -204,6 +226,9 @@ public class GovernedChatController {
             // Multi-candidate pre-commit transparent failover loop (ADR-0003 & ADR-0006).
             Set<UUID> triedRoutes = new LinkedHashSet<>();
             while (current != null) {
+                MDC.put("step_id", current.stepId().toString());
+                MDC.put("attempt_id", current.attemptId().toString());
+                MDC.put("route", current.route().name());
                 triedRoutes.add(current.route().id());
                 Request upstreamRequest = buildUpstreamRequest(chat, current);
                 Call call = clientForAttempt(current).newCall(upstreamRequest);
@@ -273,8 +298,12 @@ public class GovernedChatController {
                         definiteRetryable, outcome.errorClass(), outcome.upstreamStatus(), resolveAfter(),
                         nextRouteId, inTokensBound, chat.maxOutputTokens());
                 switch (transition) {
-                    case FailoverTransitionResult.Admitted admittedNext -> current = admittedNext.attempt();
+                    case FailoverTransitionResult.Admitted admittedNext -> {
+                        metrics.recordFailover(true);
+                        current = admittedNext.attempt();
+                    }
                     case FailoverTransitionResult.Denied denied -> {
+                        metrics.recordFailover(false);
                         writePreCommitError(response, denied.error());
                         return;
                     }
@@ -284,6 +313,12 @@ public class GovernedChatController {
             writePreCommitError(response, e.apiError());
         } catch (ProtocolValidationException e) {
             writePreCommitError(response, ApiError.invalidRequest(e.code(), null, e.getMessage()));
+        } finally {
+            metrics.recordRequestDuration(isStreamRequest, System.nanoTime() - requestStartNanos);
+            MDC.remove("run_id");
+            MDC.remove("step_id");
+            MDC.remove("attempt_id");
+            MDC.remove("route");
         }
     }
 
@@ -323,35 +358,42 @@ public class GovernedChatController {
             IdempotencyLookup lookup = ledgerService.lookupIdempotentStep(runId, idempotencyKey, requestHmac);
             switch (lookup.status()) {
                 case KEY_REUSE_CONFLICT -> {
+                    metrics.recordIdempotency("conflict");
                     ErrorResponses.write(response, ApiError.terminalConflict(
                             "idempotency_key_reuse",
                             "Idempotency-Key was already used with a different request payload"));
                     return null;
                 }
                 case IN_PROGRESS -> {
+                    metrics.recordIdempotency("in_progress");
                     ErrorResponses.write(response, ApiError.stepInProgress(1));
                     return null;
                 }
                 case SUCCEEDED -> {
                     Optional<CapturedResponse> captured = captureService.loadForReplay(runId, lookup.stepId());
                     if (captured.isPresent()) {
+                        metrics.recordIdempotency("replay");
                         writeReplayResponse(response, runId, lookup.stepId(), captured.get());
                         return null;
                     }
+                    metrics.recordIdempotency("terminal");
                     ErrorResponses.write(response, ApiError.terminalConflict(
                             "step_already_succeeded",
                             "Step already succeeded and no capture payload is available for replay"));
                     return null;
                 }
                 case TERMINAL_NO_RETRY -> {
+                    metrics.recordIdempotency("terminal");
                     ErrorResponses.write(response, ApiError.terminalConflict(
                             "step_terminal_no_retry",
                             "Step is in terminal state '" + lookup.stepState() + "'; use a new Idempotency-Key"));
                     return null;
                 }
                 case RETRYABLE_FAILED -> {
-                    return ledgerService.claimRetryAttempt(
+                    AdmittedAttempt claimed = ledgerService.claimRetryAttempt(
                             runId, lookup.stepId(), chat.model(), inTokensBound, chat.maxOutputTokens());
+                    metrics.recordIdempotency("retry_claimed");
+                    return claimed;
                 }
                 case NOT_FOUND -> {
                     Optional<AdmittedAttempt> admitted = ledgerService.admitNewStep(new AdmissionCommand(
@@ -485,6 +527,7 @@ public class GovernedChatController {
             AtomicReference<String> cancelReason,
             HttpServletResponse response) {
         AttemptTimers timers = startTimers(admitted, call, cancelReason, true);
+        long dispatchStartNanos = System.nanoTime();
         Response upstream = null;
         boolean committed = false;
         boolean clientDisconnected = false;
@@ -575,6 +618,7 @@ public class GovernedChatController {
                         preludeBytes += event.toWire().getBytes(StandardCharsets.UTF_8).length;
                         if (chunk.hasSemanticDelta()) {
                             timers.cancelFirstSemanticTimeout();
+                            metrics.recordTtft(System.nanoTime() - dispatchStartNanos);
                             boolean commitOk = isFallbackRoute(admitted)
                                     ? ledgerService.commitWithOptionalPinSwitch(
                                             admitted.runId(), admitted.stepId(), admitted.attemptId(),
@@ -595,8 +639,10 @@ public class GovernedChatController {
                                 if (detachedStreamPermits.tryAcquire()) {
                                     holdingDetachedPermit = true;
                                     detachedStreamContinuedCount.incrementAndGet();
+                                    metrics.recordDetachedStream(true);
                                 } else {
                                     detachedStreamRejectedCount.incrementAndGet();
+                                    metrics.recordDetachedStream(false);
                                     cancelReason.compareAndSet(null, "detached_stream_rejected");
                                     call.cancel();
                                     ledgerService.settleIncompleteUsage(
@@ -618,8 +664,10 @@ public class GovernedChatController {
                             if (detachedStreamPermits.tryAcquire()) {
                                 holdingDetachedPermit = true;
                                 detachedStreamContinuedCount.incrementAndGet();
+                                metrics.recordDetachedStream(true);
                             } else {
                                 detachedStreamRejectedCount.incrementAndGet();
+                                metrics.recordDetachedStream(false);
                                 cancelReason.compareAndSet(null, "detached_stream_rejected");
                                 call.cancel();
                                 ledgerService.settleIncompleteUsage(

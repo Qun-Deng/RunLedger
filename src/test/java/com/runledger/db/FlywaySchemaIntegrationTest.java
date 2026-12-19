@@ -56,7 +56,7 @@ class FlywaySchemaIntegrationTest {
         Integer applied = jdbc.sql("select count(*) from flyway_schema_history where success")
                 .query(Integer.class)
                 .single();
-        assertThat(applied).isEqualTo(3);
+        assertThat(applied).isEqualTo(4);
 
         Integer idleCol = jdbc.sql("""
                         select count(*) from information_schema.columns

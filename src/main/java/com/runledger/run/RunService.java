@@ -5,15 +5,21 @@ import com.runledger.controlplane.ControlPlaneService;
 import com.runledger.controlplane.ControlPlaneService.MintedApiKey;
 import com.runledger.controlplane.ControlPlaneService.PolicySnapshot;
 import com.runledger.ledger.LedgerException;
+import com.runledger.ledger.LedgerReconciler;
+import com.runledger.ledger.LedgerReconciler.AccountRebuildResult;
+import com.runledger.observability.RunLedgerMetrics;
 import com.runledger.protocol.CanonicalJson;
 import com.runledger.security.AuthService.AuthenticatedKey;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,14 +36,20 @@ public class RunService {
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
     private final ControlPlaneService controlPlane;
+    private final LedgerReconciler reconciler;
+    private final RunLedgerMetrics metrics;
 
     public RunService(
             @Qualifier("jdbcClient") JdbcClient jdbc,
             @Qualifier("ledgerTransactionTemplate") TransactionTemplate tx,
-            ControlPlaneService controlPlane) {
+            ControlPlaneService controlPlane,
+            LedgerReconciler reconciler,
+            RunLedgerMetrics metrics) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.controlPlane = controlPlane;
+        this.reconciler = reconciler;
+        this.metrics = metrics;
     }
 
     public record CreateRunRequest(
@@ -340,6 +352,178 @@ public class RunService {
         return run;
     }
 
+    /** Audit read: ordered Steps with nested Attempts for a Run (requires runs:read + ownership). */
+    public Map<String, Object> getRunSteps(AuthenticatedKey caller, UUID runId) {
+        requireReadAccess(caller, runId);
+        List<Map<String, Object>> steps = jdbc.sql("""
+                SELECT id, idempotency_key, state, created_at, updated_at, completed_at
+                FROM steps
+                WHERE run_id = :runId
+                ORDER BY created_at ASC, id ASC
+                """)
+                .param("runId", runId)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getObject("id", UUID.class).toString());
+                    m.put("idempotency_key", rs.getString("idempotency_key"));
+                    m.put("state", rs.getString("state"));
+                    m.put("created_at", rs.getTimestamp("created_at").toInstant().toString());
+                    m.put("updated_at", rs.getTimestamp("updated_at").toInstant().toString());
+                    Timestamp comp = rs.getTimestamp("completed_at");
+                    m.put("completed_at", comp == null ? null : comp.toInstant().toString());
+                    m.put("attempts", new ArrayList<Map<String, Object>>());
+                    return m;
+                })
+                .list();
+
+        Map<String, Map<String, Object>> byStepId = new LinkedHashMap<>();
+        for (Map<String, Object> step : steps) {
+            byStepId.put((String) step.get("id"), step);
+        }
+
+        jdbc.sql("""
+                SELECT id, step_id, attempt_no, route_id, cache_domain, state,
+                       reserved_micros, cost_micros, overshoot_micros, estimated,
+                       settlement_reason, error_class, upstream_status,
+                       in_tokens_bound, requested_max_output_tokens, effective_max_output_tokens,
+                       started_at, first_semantic_at, finished_at
+                FROM attempts
+                WHERE run_id = :runId
+                ORDER BY attempt_no ASC, started_at ASC
+                """)
+                .param("runId", runId)
+                .query((rs, rowNum) -> {
+                    String stepId = rs.getObject("step_id", UUID.class).toString();
+                    Map<String, Object> a = new LinkedHashMap<>();
+                    a.put("id", rs.getObject("id", UUID.class).toString());
+                    a.put("attempt_no", rs.getInt("attempt_no"));
+                    a.put("route_id", rs.getObject("route_id", UUID.class).toString());
+                    a.put("cache_domain", rs.getString("cache_domain"));
+                    a.put("state", rs.getString("state"));
+                    a.put("reserved_micros", rs.getLong("reserved_micros"));
+                    a.put("cost_micros", rs.getObject("cost_micros"));
+                    a.put("overshoot_micros", rs.getLong("overshoot_micros"));
+                    a.put("estimated", rs.getBoolean("estimated"));
+                    a.put("settlement_reason", rs.getString("settlement_reason"));
+                    a.put("error_class", rs.getString("error_class"));
+                    a.put("upstream_status", rs.getObject("upstream_status"));
+                    a.put("in_tokens_bound", rs.getInt("in_tokens_bound"));
+                    a.put("requested_max_output_tokens", rs.getInt("requested_max_output_tokens"));
+                    a.put("effective_max_output_tokens", rs.getInt("effective_max_output_tokens"));
+                    a.put("started_at", rs.getTimestamp("started_at").toInstant().toString());
+                    Timestamp firstSem = rs.getTimestamp("first_semantic_at");
+                    a.put("first_semantic_at", firstSem == null ? null : firstSem.toInstant().toString());
+                    Timestamp fin = rs.getTimestamp("finished_at");
+                    a.put("finished_at", fin == null ? null : fin.toInstant().toString());
+                    Map<String, Object> parent = byStepId.get(stepId);
+                    if (parent != null) {
+                        @SuppressWarnings("unchecked")
+                        List<Map<String, Object>> list = (List<Map<String, Object>>) parent.get("attempts");
+                        list.add(a);
+                    }
+                    return a;
+                })
+                .list();
+
+        return Map.of("run_id", runId.toString(), "steps", steps);
+    }
+
+    /** Audit read: chronological run_events for a Run (requires runs:read + ownership). */
+    public Map<String, Object> getRunEvents(AuthenticatedKey caller, UUID runId, int limit) {
+        requireReadAccess(caller, runId);
+        int bounded = Math.max(1, Math.min(500, limit));
+        List<Map<String, Object>> events = jdbc.sql("""
+                SELECT id, step_id, attempt_id, type, payload::text AS payload_text, created_at
+                FROM run_events
+                WHERE run_id = :runId
+                ORDER BY id ASC
+                LIMIT :limit
+                """)
+                .param("runId", runId)
+                .param("limit", bounded)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> e = new LinkedHashMap<>();
+                    e.put("id", rs.getLong("id"));
+                    UUID sId = rs.getObject("step_id", UUID.class);
+                    UUID aId = rs.getObject("attempt_id", UUID.class);
+                    e.put("step_id", sId == null ? null : sId.toString());
+                    e.put("attempt_id", aId == null ? null : aId.toString());
+                    e.put("type", rs.getString("type"));
+                    String payload = rs.getString("payload_text");
+                    e.put("payload", payload == null ? Map.of() : CanonicalJson.parseObject(payload));
+                    e.put("created_at", rs.getTimestamp("created_at").toInstant().toString());
+                    return e;
+                })
+                .list();
+        return Map.of("run_id", runId.toString(), "events", events);
+    }
+
+    /** Audit read: append-only ledger entries + live rebuild reconciliation for a Run. */
+    public Map<String, Object> getRunLedger(AuthenticatedKey caller, UUID runId) {
+        requireReadAccess(caller, runId);
+        UUID runAccountId = jdbc.sql("SELECT run_account_id FROM runs WHERE id = :runId")
+                .param("runId", runId)
+                .query(UUID.class)
+                .single();
+        AccountRebuildResult rebuild = reconciler.verifyAccount(runAccountId);
+        List<String> parityMismatches = reconciler.verifyAttemptParityForRun(runId);
+
+        List<Map<String, Object>> entries = jdbc.sql("""
+                SELECT l.id, l.account_id, a.scope_type, l.step_id, l.attempt_id,
+                       l.entry_type, l.amount_micros, l.idempotency_key,
+                       l.metadata::text AS meta_text, l.created_at
+                FROM ledger_entries l
+                JOIN budget_accounts a ON a.id = l.account_id
+                WHERE l.run_id = :runId
+                ORDER BY l.id ASC
+                """)
+                .param("runId", runId)
+                .query((rs, rowNum) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("account_id", rs.getObject("account_id", UUID.class).toString());
+                    row.put("scope_type", rs.getString("scope_type"));
+                    UUID sId = rs.getObject("step_id", UUID.class);
+                    UUID aId = rs.getObject("attempt_id", UUID.class);
+                    row.put("step_id", sId == null ? null : sId.toString());
+                    row.put("attempt_id", aId == null ? null : aId.toString());
+                    row.put("entry_type", rs.getString("entry_type"));
+                    row.put("amount_micros", rs.getLong("amount_micros"));
+                    row.put("idempotency_key", rs.getString("idempotency_key"));
+                    String meta = rs.getString("meta_text");
+                    row.put("metadata", meta == null ? Map.of() : CanonicalJson.parseObject(meta));
+                    row.put("created_at", rs.getTimestamp("created_at").toInstant().toString());
+                    return row;
+                })
+                .list();
+
+        Map<String, Object> recon = new LinkedHashMap<>();
+        recon.put("run_account_id", runAccountId.toString());
+        recon.put("matches", rebuild.matches());
+        recon.put("actual_reserved_micros", rebuild.actualReserved());
+        recon.put("rebuilt_reserved_micros", rebuild.rebuiltReserved());
+        recon.put("actual_unknown_held_micros", rebuild.actualUnknownHeld());
+        recon.put("rebuilt_unknown_held_micros", rebuild.rebuiltUnknownHeld());
+        recon.put("actual_spent_micros", rebuild.actualSpent());
+        recon.put("rebuilt_spent_micros", rebuild.rebuiltSpent());
+        recon.put("attempt_parity_mismatches", parityMismatches);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("run_id", runId.toString());
+        out.put("reconciliation", recon);
+        out.put("entries", entries);
+        return out;
+    }
+
+    private void requireReadAccess(AuthenticatedKey caller, UUID runId) {
+        if (!caller.hasScope("runs:read")) {
+            throw new LedgerException(new ApiError(
+                    403, "forbidden_scope", "API key lacks required scope 'runs:read'",
+                    "auth_error", null, false, null));
+        }
+        verifyRunAccess(caller, runId);
+    }
+
     public void completeRun(AuthenticatedKey caller, UUID runId) {
         if (caller.runId() != null || !caller.hasScope("runs:create")) {
             throw new LedgerException(new ApiError(
@@ -418,6 +602,16 @@ public class RunService {
                     .param("payload", "cancel:" + runId)
                     .query(String.class)
                     .optional();
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        metrics.recordCancellation("api");
+                    }
+                });
+            } else {
+                metrics.recordCancellation("api");
+            }
         });
     }
 

@@ -37,6 +37,7 @@ public class CaptureService {
     private final CryptoService crypto;
     private final RunLedgerProperties props;
     private final Semaphore memoryBudgetPermits;
+    private final int totalMemoryBudgetUnits;
     private final AtomicLong skippedCount = new AtomicLong();
 
     public CaptureService(
@@ -48,8 +49,8 @@ public class CaptureService {
         this.captureTx = captureTx;
         this.crypto = crypto;
         this.props = props;
-        int totalUnits = Math.max(1, props.getCapture().getMemoryBudgetBytes() / PERMIT_UNIT_BYTES);
-        this.memoryBudgetPermits = new Semaphore(totalUnits);
+        this.totalMemoryBudgetUnits = Math.max(1, props.getCapture().getMemoryBudgetBytes() / PERMIT_UNIT_BYTES);
+        this.memoryBudgetPermits = new Semaphore(totalMemoryBudgetUnits);
     }
 
     public record CapturedResponse(String contentType, byte[] plaintext) {
@@ -57,6 +58,11 @@ public class CaptureService {
 
     public long skippedCount() {
         return skippedCount.get();
+    }
+
+    public long inMemoryReservedBytes() {
+        long inUseUnits = Math.max(0L, totalMemoryBudgetUnits - memoryBudgetPermits.availablePermits());
+        return inUseUnits * PERMIT_UNIT_BYTES;
     }
 
     public CaptureBuffer newBuffer(boolean enabled) {

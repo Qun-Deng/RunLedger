@@ -3,6 +3,7 @@ package com.runledger.controlplane;
 import com.runledger.api.ApiError;
 import com.runledger.ledger.LedgerException;
 import com.runledger.pricing.PricingEngine.PriceBookSnapshot;
+import com.runledger.protocol.CanonicalJson;
 import com.runledger.protocol.TerminalMode;
 import com.runledger.security.CryptoService;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -100,6 +101,71 @@ public class ControlPlaneService {
                 .param("name", name)
                 .update();
         return id;
+    }
+
+    public boolean projectBelongsToTenant(UUID tenantId, UUID projectId) {
+        Integer cnt = jdbc.sql("SELECT COUNT(*) FROM projects WHERE id = :projectId AND tenant_id = :tenantId")
+                .param("projectId", projectId)
+                .param("tenantId", tenantId)
+                .query(Integer.class)
+                .single();
+        return cnt != null && cnt > 0;
+    }
+
+    public boolean tenantExists(UUID tenantId) {
+        Integer cnt = jdbc.sql("SELECT COUNT(*) FROM tenants WHERE id = :tenantId")
+                .param("tenantId", tenantId)
+                .query(Integer.class)
+                .single();
+        return cnt != null && cnt > 0;
+    }
+
+    public void recordAdminAudit(
+            String actor, String action, String targetType, String targetId, Map<String, Object> payload) {
+        jdbc.sql("""
+                INSERT INTO admin_audit_log (actor, action, target_type, target_id, payload)
+                VALUES (:actor, :action, :targetType, :targetId, CAST(:payload AS jsonb))
+                """)
+                .param("actor", actor)
+                .param("action", action)
+                .param("targetType", targetType)
+                .param("targetId", targetId)
+                .param("payload", CanonicalJson.write(payload == null ? Map.of() : payload))
+                .update();
+    }
+
+    public List<Map<String, Object>> listAdminAuditLogs(UUID tenantIdOrNull, int limit) {
+        int bounded = Math.max(1, Math.min(500, limit));
+        String sql = tenantIdOrNull == null
+                ? """
+                  SELECT id, actor, action, target_type, target_id, payload::text AS payload_text, created_at
+                  FROM admin_audit_log
+                  ORDER BY id DESC
+                  LIMIT :limit
+                  """
+                : """
+                  SELECT id, actor, action, target_type, target_id, payload::text AS payload_text, created_at
+                  FROM admin_audit_log
+                  WHERE payload->>'tenant_id' = :tenantId
+                  ORDER BY id DESC
+                  LIMIT :limit
+                  """;
+        var spec = jdbc.sql(sql).param("limit", bounded);
+        if (tenantIdOrNull != null) {
+            spec = spec.param("tenantId", tenantIdOrNull.toString());
+        }
+        return spec.query((rs, rowNum) -> {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("id", rs.getLong("id"));
+            m.put("actor", rs.getString("actor"));
+            m.put("action", rs.getString("action"));
+            m.put("target_type", rs.getString("target_type"));
+            m.put("target_id", rs.getString("target_id"));
+            String p = rs.getString("payload_text");
+            m.put("payload", p == null ? Map.of() : CanonicalJson.parseObject(p));
+            m.put("created_at", rs.getTimestamp("created_at").toInstant().toString());
+            return m;
+        }).list();
     }
 
     /**

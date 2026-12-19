@@ -10,8 +10,8 @@ spring:
     password: ${SPRING_DATASOURCE_PASSWORD:runledger}
     hikari:
       pool-name: runledger-ledger
-      maximum-pool-size: 8
-      minimum-idle: 1
+      maximum-pool-size: ${RUNLEDGER_LEDGER_POOL_SIZE:20}
+      minimum-idle: 2
       connection-timeout: 3000
   flyway:
     enabled: true
@@ -32,15 +32,25 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       show-details: never
+  metrics:
+    tags:
+      application: runledger
+    distribution:
+      percentiles-histogram:
+        runledger.admission.duration: true
+        runledger.ttft.duration: true
+        runledger.request.duration: true
 
 logging:
   level:
     root: INFO
     com.runledger: INFO
+  pattern:
+    correlation: "[run=%X{run_id:-} step=%X{step_id:-} att=%X{attempt_id:-} route=%X{route:-}] "
 
 runledger:
   m1:

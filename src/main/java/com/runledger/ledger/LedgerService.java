@@ -5,6 +5,7 @@ import com.runledger.config.RunLedgerProperties;
 import com.runledger.controlplane.ControlPlaneService;
 import com.runledger.controlplane.ControlPlaneService.PolicySnapshot;
 import com.runledger.controlplane.ControlPlaneService.RouteSnapshot;
+import com.runledger.observability.RunLedgerMetrics;
 import com.runledger.pricing.PricingEngine;
 import com.runledger.pricing.PricingEngine.CostBreakdown;
 import com.runledger.pricing.PricingEngine.ReserveBreakdown;
@@ -17,6 +18,8 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.SQLException;
@@ -51,6 +54,7 @@ public class LedgerService {
     private final RouteHealthTracker routeHealth;
     private final CryptoService crypto;
     private final RunLedgerProperties props;
+    private final RunLedgerMetrics metrics;
 
     public LedgerService(
             @Qualifier("jdbcClient") JdbcClient jdbc,
@@ -58,13 +62,15 @@ public class LedgerService {
             ControlPlaneService controlPlane,
             RouteHealthTracker routeHealth,
             CryptoService crypto,
-            RunLedgerProperties props) {
+            RunLedgerProperties props,
+            RunLedgerMetrics metrics) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.controlPlane = controlPlane;
         this.routeHealth = routeHealth;
         this.crypto = crypto;
         this.props = props;
+        this.metrics = metrics;
     }
 
     // -----------------------------------------------------------------------
@@ -291,6 +297,7 @@ public class LedgerService {
                         insertRunEvent(run.id(), stepId, null, "route_pinned",
                                 Map.of("route_id", effectiveRoute.id().toString(),
                                         "cache_domain", effectiveRoute.cacheDomain()));
+                        afterCommit(() -> metrics.recordPinEvent("route_pinned"));
                     }
                     if (toolsSchemaChanged) {
                         insertRunEvent(run.id(), stepId, null, "tool_schema_changed",
@@ -654,17 +661,21 @@ public class LedgerService {
                         Map.of("from_route_id", currentPin.toString(),
                                 "to_route_id", newRouteId.toString(),
                                 "to_cache_domain", committedRoute.cacheDomain()));
+                afterCommit(() -> metrics.recordPinEvent("fallback_route_switch"));
                 insertRunEvent(run.id(), stepId, attemptId, "cache_affinity_broken",
                         Map.of("from_cache_domain", run.cacheDomain() == null ? "" : run.cacheDomain(),
                                 "to_cache_domain", committedRoute.cacheDomain()));
+                afterCommit(() -> metrics.recordPinEvent("cache_affinity_broken"));
                 if (concurrentOld > 0) {
                     insertRunEvent(run.id(), stepId, attemptId, "concurrent_old_route_step",
                             Map.of("old_route_id", currentPin.toString(), "count", concurrentOld));
+                    afterCommit(() -> metrics.recordPinEvent("concurrent_old_route_step"));
                 }
             } else {
                 insertRunEvent(run.id(), stepId, attemptId, "pin_race_lost",
                         Map.of("current_pin_route_id", currentPin.toString(),
                                 "attempt_route_id", newRouteId.toString()));
+                afterCommit(() -> metrics.recordPinEvent("pin_race_lost"));
             }
         }
     }
@@ -1136,10 +1147,22 @@ public class LedgerService {
             if (overshoot > 0) {
                 insertRunEvent(runId, stepId, attemptId, "budget_overshoot",
                         Map.of("reserved_micros", reserved, "actual_micros", actual, "overshoot_micros", overshoot));
+                long overshootVal = overshoot;
+                afterCommit(() -> metrics.recordOvershoot(overshootVal));
             }
 
             // FR-18 Loop Guard evaluation inside settlement TX while holding Run row lock (ADR-0008).
             LoopEvalResult loop = evaluateLoopGuard(run, stepId, toolCalls);
+            boolean newlyBlocked = loop.blocked() && run.loopBlockedAt() == null;
+            boolean newlySuspected = loop.suspected() && run.loopSuspectedAt() == null;
+            afterCommit(() -> {
+                metrics.recordSettlement("actual_usage");
+                if (newlyBlocked) {
+                    metrics.recordLoopGuard("block");
+                } else if (newlySuspected) {
+                    metrics.recordLoopGuard("warn");
+                }
+            });
 
             return new SettlementResult(true, actual, overshoot, cost.cacheSavedMicros(),
                     loop.suspected(), loop.blocked());
@@ -1216,6 +1239,7 @@ public class LedgerService {
                 .param("upstreamStatus", upstreamStatus)
                 .param("attemptId", attempt.id())
                 .update();
+        afterCommit(() -> metrics.recordSettlement("pre_commit_release"));
     }
 
     private void finalizeStepStateInTx(UUID stepId, boolean retryable) {
@@ -1311,6 +1335,7 @@ public class LedgerService {
                     .param("stepId", stepId)
                     .update();
 
+            afterCommit(() -> metrics.recordSettlement("incomplete_usage"));
             return new SettlementResult(true, reserved, 0, 0,
                     run.loopSuspectedAt() != null, run.loopBlockedAt() != null);
         }));
@@ -1374,6 +1399,7 @@ public class LedgerService {
                 .param("errorClass", errorClass)
                 .param("attemptId", attempt.id())
                 .update();
+        afterCommit(() -> metrics.recordSettlement("unknown_hold"));
     }
 
     private void finalizeStepIfNoActiveAttemptsInTx(UUID stepId) {
@@ -1445,6 +1471,7 @@ public class LedgerService {
         }
 
         finalizeStepIfNoActiveAttemptsInTx(stepId);
+        afterCommit(() -> metrics.recordSettlement("unknown_charged"));
         return true;
     }
 
@@ -2003,6 +2030,19 @@ public class LedgerService {
 
     private static Instant minInstant(Instant a, Instant b) {
         return a.isBefore(b) ? a : b;
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     private <T> T executeWithDeadlockRetry(Supplier<T> action) {

@@ -2,6 +2,7 @@ package com.runledger.runtime;
 
 import com.runledger.config.RunLedgerProperties;
 import com.runledger.ledger.LedgerService;
+import com.runledger.observability.RunLedgerMetrics;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -49,6 +50,7 @@ public class RecoverySweeper {
     private final JdbcClient captureJdbc;
     private final LedgerService ledgerService;
     private final RunLedgerProperties props;
+    private final RunLedgerMetrics metrics;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -62,12 +64,14 @@ public class RecoverySweeper {
             @Qualifier("jdbcClient") JdbcClient ledgerJdbc,
             @Qualifier("captureJdbcClient") JdbcClient captureJdbc,
             LedgerService ledgerService,
-            RunLedgerProperties props) {
+            RunLedgerProperties props,
+            RunLedgerMetrics metrics) {
         this.ledgerDataSource = ledgerDataSource;
         this.ledgerJdbc = ledgerJdbc;
         this.captureJdbc = captureJdbc;
         this.ledgerService = ledgerService;
         this.props = props;
+        this.metrics = metrics;
     }
 
     public record SweepStats(
@@ -314,6 +318,13 @@ public class RecoverySweeper {
                 """)
                 .param("batch", batch)
                 .update();
+
+        metrics.recordSweeperItems("reserved_released", reservedReleased);
+        metrics.recordSweeperItems("active_unknown", movedToUnknown);
+        metrics.recordSweeperItems("unknown_resolved", unknownResolved);
+        metrics.recordSweeperItems("runs_expired", runsExpired);
+        metrics.recordSweeperItems("orphan_steps", orphanStepsReconciled);
+        metrics.recordSweeperItems("captures_deleted", capturesDeleted);
 
         return new SweepStats(true, reservedReleased, movedToUnknown, unknownResolved,
                 runsExpired, orphanStepsReconciled, capturesDeleted);

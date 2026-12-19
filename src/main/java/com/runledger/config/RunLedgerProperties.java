@@ -2,6 +2,9 @@ package com.runledger.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Runtime configuration for RunLedger Core v1 (keys, capture bounds, pool isolation, leases).
  * Dev defaults are provided for local tests; production deployments must inject strong secrets.
@@ -16,6 +19,7 @@ public class RunLedgerProperties {
     private final Streaming streaming = new Streaming();
     private final Sweeper sweeper = new Sweeper();
     private final CircuitBreaker circuitBreaker = new CircuitBreaker();
+    private final Admin admin = new Admin();
 
     public Security getSecurity() {
         return security;
@@ -45,6 +49,10 @@ public class RunLedgerProperties {
         return circuitBreaker;
     }
 
+    public Admin getAdmin() {
+        return admin;
+    }
+
     public static class Security {
         public static final String DEV_ENCRYPTION_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
         public static final String DEV_HMAC_KEY = "runledger-dev-hmac-key-do-not-use-in-prod";
@@ -58,6 +66,10 @@ public class RunLedgerProperties {
         private String hmacKey = DEV_HMAC_KEY;
         /** Server-side pepper mixed into API key SHA-256 hashes. */
         private String apiKeyPepper = DEV_PEPPER;
+        /** Explicit allowlist of private/loopback hosts permitted for self-hosted upstreams (default empty = deny all private IPs). */
+        private List<String> allowedPrivateHosts = new ArrayList<>();
+        /** When true, rejects plain http:// provider URLs unless host is explicitly allowlisted. */
+        private boolean requireHttpsProviders = false;
 
         public boolean isRequireProductionSecrets() {
             return requireProductionSecrets;
@@ -89,6 +101,22 @@ public class RunLedgerProperties {
 
         public void setApiKeyPepper(String apiKeyPepper) {
             this.apiKeyPepper = apiKeyPepper;
+        }
+
+        public List<String> getAllowedPrivateHosts() {
+            return allowedPrivateHosts;
+        }
+
+        public void setAllowedPrivateHosts(List<String> allowedPrivateHosts) {
+            this.allowedPrivateHosts = allowedPrivateHosts == null ? new ArrayList<>() : new ArrayList<>(allowedPrivateHosts);
+        }
+
+        public boolean isRequireHttpsProviders() {
+            return requireHttpsProviders;
+        }
+
+        public void setRequireHttpsProviders(boolean requireHttpsProviders) {
+            this.requireHttpsProviders = requireHttpsProviders;
         }
     }
 
@@ -258,6 +286,22 @@ public class RunLedgerProperties {
 
         public void setCooldownSeconds(long cooldownSeconds) {
             this.cooldownSeconds = cooldownSeconds;
+        }
+    }
+
+    public static class Admin {
+        /**
+         * Platform Operator bearer token required for global control-plane operations
+         * (tenants, providers, price books, routes). Empty by default (fail-closed).
+         */
+        private String operatorToken = "";
+
+        public String getOperatorToken() {
+            return operatorToken;
+        }
+
+        public void setOperatorToken(String operatorToken) {
+            this.operatorToken = operatorToken == null ? "" : operatorToken;
         }
     }
 }

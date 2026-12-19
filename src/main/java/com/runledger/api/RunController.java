@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
@@ -62,6 +63,8 @@ public class RunController {
             out.put("loop_guard", Map.of("mode", created.loopGuardMode()));
             if (created.runScopedKey() != null) {
                 out.put("run_scoped_key", created.runScopedKey().rawToken());
+                response.setHeader("Cache-Control", "no-store");
+                response.setHeader("Pragma", "no-cache");
             }
             writeJson(response, 201, out);
         } catch (LedgerException e) {
@@ -80,6 +83,46 @@ public class RunController {
             UUID runId = parseUuid(id);
             Map<String, Object> summary = runService.getRunSummary(caller, runId);
             writeJson(response, 200, summary);
+        } catch (LedgerException e) {
+            ErrorResponses.write(response, e.apiError());
+        }
+    }
+
+    @GetMapping("/{id}/steps")
+    public void getRunSteps(@PathVariable("id") String id,
+                            HttpServletRequest request,
+                            HttpServletResponse response) {
+        try {
+            AuthenticatedKey caller = authService.authenticate(request.getHeader("Authorization"));
+            UUID runId = parseUuid(id);
+            writeJson(response, 200, runService.getRunSteps(caller, runId));
+        } catch (LedgerException e) {
+            ErrorResponses.write(response, e.apiError());
+        }
+    }
+
+    @GetMapping("/{id}/events")
+    public void getRunEvents(@PathVariable("id") String id,
+                             @RequestParam(name = "limit", defaultValue = "100") int limit,
+                             HttpServletRequest request,
+                             HttpServletResponse response) {
+        try {
+            AuthenticatedKey caller = authService.authenticate(request.getHeader("Authorization"));
+            UUID runId = parseUuid(id);
+            writeJson(response, 200, runService.getRunEvents(caller, runId, limit));
+        } catch (LedgerException e) {
+            ErrorResponses.write(response, e.apiError());
+        }
+    }
+
+    @GetMapping("/{id}/ledger")
+    public void getRunLedger(@PathVariable("id") String id,
+                             HttpServletRequest request,
+                             HttpServletResponse response) {
+        try {
+            AuthenticatedKey caller = authService.authenticate(request.getHeader("Authorization"));
+            UUID runId = parseUuid(id);
+            writeJson(response, 200, runService.getRunLedger(caller, runId));
         } catch (LedgerException e) {
             ErrorResponses.write(response, e.apiError());
         }
