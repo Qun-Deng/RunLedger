@@ -10,7 +10,9 @@ import java.util.List;
  *
  * <p>Handles arbitrary chunk splits (including in the middle of UTF-8 sequences and between
  * CR/LF), BOM, CR/LF/CRLF, multi-line data, comments, empty data lines, and bounded line/event
- * sizes. It decodes only complete lines, so UTF-8 characters split across reads are safe.</p>
+ * sizes. It decodes only complete lines, so UTF-8 characters split across reads are safe. As a
+ * stateless proxy framing parser, {@code id} is intentionally reset per dispatched event rather
+ * than carried across events for EventSource reconnect state.</p>
  */
 public final class SseParser {
 
@@ -124,17 +126,18 @@ public final class SseParser {
         }
 
         switch (field) {
-            case "event" -> eventType = value;
+            case "event" -> {
+                addEventBytes(value.getBytes(StandardCharsets.UTF_8).length);
+                eventType = value;
+            }
             case "data" -> {
-                eventBytes += value.getBytes(StandardCharsets.UTF_8).length + 1;
-                if (eventBytes > maxEventBytes) {
-                    throw new SseLimitException("SSE event exceeds " + maxEventBytes + " bytes");
-                }
+                addEventBytes(value.getBytes(StandardCharsets.UTF_8).length + 1);
                 data.append(value).append('\n');
                 hasData = true;
             }
             case "id" -> {
                 if (!value.contains("\u0000")) {
+                    addEventBytes(value.getBytes(StandardCharsets.UTF_8).length);
                     id = value;
                 }
             }
@@ -150,6 +153,13 @@ public final class SseParser {
             default -> {
                 // Unknown fields are ignored.
             }
+        }
+    }
+
+    private void addEventBytes(int bytes) {
+        eventBytes += bytes;
+        if (eventBytes > maxEventBytes) {
+            throw new SseLimitException("SSE event exceeds " + maxEventBytes + " bytes");
         }
     }
 

@@ -39,6 +39,9 @@ public final class ChatStreamAssembler {
             if (delta.reasoningContent() != null) {
                 state.reasoning.append(delta.reasoningContent());
             }
+            if (delta.refusal() != null) {
+                state.refusal.append(delta.refusal());
+            }
             for (CanonicalChatChunk.ToolCallDelta call : delta.toolCalls()) {
                 ToolState tool = state.tools.computeIfAbsent(call.index(), ignored -> new ToolState());
                 if (call.id() != null && !call.id().isEmpty()) {
@@ -85,11 +88,12 @@ public final class ChatStreamAssembler {
         return usage;
     }
 
-    /** Terminal success contract for the route's declared mode. Usage completeness is separate. */
+    /** Terminal success contract for the route's declared mode. Usage completeness is enforced for FINISH_REASON_SUFFICIENT. */
     public boolean terminalModeSatisfied(TerminalMode mode) {
         return switch (mode) {
             case REQUIRE_DONE -> sawDone;
-            case FINISH_REASON_SUFFICIENT -> sawEof && hasAnyFinishReason() && usagePresent;
+            case FINISH_REASON_SUFFICIENT -> sawEof && hasAnyFinishReason()
+                    && usagePresent && usage != null && usage.isComplete();
         };
     }
 
@@ -113,6 +117,15 @@ public final class ChatStreamAssembler {
     public String reasoning(int choiceIndex) {
         ChoiceState state = choices.get(choiceIndex);
         return state == null ? "" : state.reasoning.toString();
+    }
+
+    public String refusal() {
+        return refusal(0);
+    }
+
+    public String refusal(int choiceIndex) {
+        ChoiceState state = choices.get(choiceIndex);
+        return state == null ? "" : state.refusal.toString();
     }
 
     public String finishReason() {
@@ -152,6 +165,7 @@ public final class ChatStreamAssembler {
     private static final class ChoiceState {
         final StringBuilder content = new StringBuilder();
         final StringBuilder reasoning = new StringBuilder();
+        final StringBuilder refusal = new StringBuilder();
         final TreeMap<Integer, ToolState> tools = new TreeMap<>();
         String finishReason;
     }

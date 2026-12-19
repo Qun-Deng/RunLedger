@@ -120,18 +120,69 @@ public final class CanonicalJson {
         return value instanceof Boolean b && b;
     }
 
+    public static Boolean strictBool(Object value, String field) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Boolean b) {
+            return b;
+        }
+        throw new ProtocolValidationException("invalid_request", field + " must be a boolean");
+    }
+
     public static Long longValue(Object value) {
+        if (value instanceof Integer i) {
+            return i.longValue();
+        }
+        if (value instanceof Long l) {
+            return l;
+        }
+        if (value instanceof Short s) {
+            return s.longValue();
+        }
+        if (value instanceof Byte b) {
+            return b.longValue();
+        }
+        if (value instanceof java.math.BigInteger bi) {
+            try {
+                return bi.longValueExact();
+            } catch (ArithmeticException e) {
+                throw new ProtocolValidationException("invalid_request", "integer value out of 64-bit range");
+            }
+        }
         if (value instanceof Number n) {
-            return n.longValue();
+            double d = n.doubleValue();
+            if (Double.isFinite(d) && d == Math.rint(d) && d >= Long.MIN_VALUE && d <= Long.MAX_VALUE) {
+                return (long) d;
+            }
+            throw new ProtocolValidationException("invalid_request", "expected integer value, got " + value);
         }
         return null;
     }
 
     public static Integer intValue(Object value) {
-        if (value instanceof Number n) {
-            return n.intValue();
+        Long l = longValue(value);
+        if (l == null) {
+            return null;
         }
-        return null;
+        if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+            throw new ProtocolValidationException("invalid_request", "integer value out of 32-bit range");
+        }
+        return l.intValue();
+    }
+
+    public static Integer strictInt(Object value, String field) {
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof Number)) {
+            throw new ProtocolValidationException("invalid_request", field + " must be an integer");
+        }
+        try {
+            return intValue(value);
+        } catch (ProtocolValidationException e) {
+            throw new ProtocolValidationException("invalid_request", field + " must be a 32-bit integer");
+        }
     }
 
     @SuppressWarnings("unchecked")

@@ -118,13 +118,76 @@ class OpenAiProtocolKernelTest {
     }
 
     @Test
-    void requiresUsageForFinishReasonSufficientMode() {
+    void parsesRefusalDeltaAsSemanticAndAssemblesIt() {
+        CanonicalChatChunk chunk = parser.parse("""
+                {"choices":[{"index":0,"delta":{"refusal":"I cannot help with that."}}]}
+                """);
+        assertThat(chunk.hasSemanticDelta()).isTrue();
+
         ChatStreamAssembler assembler = new ChatStreamAssembler();
         assembler.accept(parser.parse("""
+                {"choices":[{"index":0,"delta":{"role":"assistant"}}]}
+                """));
+        assertThat(assembler.semanticCommitted()).isFalse();
+        assembler.accept(chunk);
+        assembler.accept(parser.parse("""
+                {"choices":[{"index":0,"delta":{"refusal":" Please rephrase."},"finish_reason":"stop"}]}
+                """));
+        assembler.markDone();
+
+        assertThat(assembler.semanticCommitted()).isTrue();
+        assertThat(assembler.refusal()).isEqualTo("I cannot help with that. Please rephrase.");
+    }
+
+    @Test
+    void rejectsInvalidUsageBoundsAndUndeclaredUsageProfileFields() {
+        assertThatThrownBy(() -> parser.parse("""
+                {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,
+                 "prompt_tokens_details":{"cached_tokens":20}}}
+                """))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_usage");
+
+        assertThatThrownBy(() -> parser.parse("""
+                {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,
+                 "completion_tokens_details":{"reasoning_tokens":8}}}
+                """))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_usage");
+
+        assertThatThrownBy(() -> parser.parse("""
+                {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,
+                 "prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":3}}
+                """))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("unsupported_usage_profile");
+
+        assertThatThrownBy(() -> parser.parse("""
+                {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,
+                 "prompt_tokens_details":{"cache_creation_input_tokens":4}}}
+                """))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("unsupported_usage_profile");
+    }
+
+    @Test
+    void requiresUsageForFinishReasonSufficientMode() {
+        ChatStreamAssembler noUsage = new ChatStreamAssembler();
+        noUsage.accept(parser.parse("""
                 {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}
                 """));
-        assembler.markEof();
-        assertThat(assembler.terminalModeSatisfied(TerminalMode.FINISH_REASON_SUFFICIENT)).isFalse();
+        noUsage.markEof();
+        assertThat(noUsage.terminalModeSatisfied(TerminalMode.FINISH_REASON_SUFFICIENT)).isFalse();
+
+        ChatStreamAssembler partialUsage = new ChatStreamAssembler();
+        partialUsage.accept(parser.parse("""
+                {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"stop"}]}
+                """));
+        partialUsage.accept(parser.parse("""
+                {"choices":[],"usage":{"prompt_tokens":80}}
+                """));
+        partialUsage.markEof();
+        assertThat(partialUsage.terminalModeSatisfied(TerminalMode.FINISH_REASON_SUFFICIENT)).isFalse();
     }
 
     @Test
@@ -161,10 +224,31 @@ class OpenAiProtocolKernelTest {
 
         assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(Map.of("messages", List.of())))
                 .isInstanceOf(ProtocolValidationException.class);
-        assertThat(CanonicalChatRequest.fromRaw(Map.of("model", "m", "stream", "yes", "messages", List.of())).stream())
-                .isFalse();
+        assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
+                Map.of("model", "m", "stream", "yes", "messages", List.of())))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_request");
+        assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
+                Map.of("model", "m", "max_tokens", "abc", "messages", List.of())))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_request");
+        assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
+                Map.of("model", "m", "max_tokens", 12.5, "messages", List.of())))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_request");
+        assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
+                Map.of("model", "m", "max_tokens", 3_000_000_000L, "messages", List.of())))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_request");
+        assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
+                Map.of("model", "m", "messages", List.of("not-an-object"))))
+                .isInstanceOf(ProtocolValidationException.class)
+                .extracting("code").isEqualTo("invalid_request");
         assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
                 Map.of("model", "m", "max_tokens", 0, "messages", List.of())))
+                .isInstanceOf(ProtocolValidationException.class);
+        assertThatThrownBy(() -> CanonicalChatRequest.fromRaw(
+                Map.of("model", "m", "stream", true, "stream_options", "bad", "messages", List.of())))
                 .isInstanceOf(ProtocolValidationException.class);
     }
 }

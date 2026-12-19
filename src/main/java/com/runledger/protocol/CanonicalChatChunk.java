@@ -34,6 +34,9 @@ public record CanonicalChatChunk(
             if (d.reasoningContent() != null && !d.reasoningContent().isEmpty()) {
                 return true;
             }
+            if (d.refusal() != null && !d.refusal().isEmpty()) {
+                return true;
+            }
             if (d.toolCalls() != null && !d.toolCalls().isEmpty()) {
                 return true;
             }

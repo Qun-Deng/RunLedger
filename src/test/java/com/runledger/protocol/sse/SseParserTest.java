@@ -92,6 +92,26 @@ class SseParserTest {
         SseParser eventBound = new SseParser(1024, 8);
         assertThatThrownBy(() -> eventBound.feed("data: 123456789\n\n".getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(SseLimitException.class);
+
+        SseParser combinedEventBound = new SseParser(1024, 16);
+        assertThatThrownBy(() -> combinedEventBound.feed(
+                "event: 12345678\nid: 12345678\ndata: a\n\n".getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(SseLimitException.class);
+    }
+
+    @Test
+    void handlesInvalidUtf8SequencesWithoutThrowing() {
+        byte[] invalidBytes = new byte[]{
+                'd', 'a', 't', 'a', ':', ' ',
+                (byte) 0xE4, (byte) 0xB8, // truncated 3-byte UTF-8 sequence
+                (byte) 0xFF, (byte) 0xFE, // invalid UTF-8 bytes
+                '\n', '\n',
+                'd', 'a', 't', 'a', ':', ' ', 'o', 'k', '\n', '\n'
+        };
+        List<SseEvent> events = parseAll(invalidBytes);
+        assertThat(events).hasSize(2);
+        assertThat(events.getFirst().data()).contains("\uFFFD");
+        assertThat(events.get(1).data()).isEqualTo("ok");
     }
 
     @Test
