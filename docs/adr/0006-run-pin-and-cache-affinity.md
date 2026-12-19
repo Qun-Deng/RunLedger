@@ -15,7 +15,7 @@ Agent 多轮会重复发送很长的前缀。每请求按价格/延迟重新选 
 3. **稳态承诺**：无 fallback 切换时，同一 Run 所有 Step 使用同一 pinned route；不因单次价格/延迟变化而切换。若 pinned route 不满足某 Step 的能力要求，返回 `409 run_route_incompatible`（不自动换 route）。
 4. **回退是显式例外**：
    - pinned route 不可用且策略 `allow_fallback=true` 时，可在提交前用下一候选 B 派发。
-   - B 到达提交点时，在**向客户端写首个语义事件前的短事务**中：锁 Run 行；若仍 `pinned_route_id=$old` 则条件更新为 B、写 `cache_affinity_broken` / `fallback_route_switch`；把 Attempt 标为 `streaming`。若此事务无法完成，不提交流。
+   - B 到达提交点时：流式路径在**向客户端写首个语义事件前的短事务**中锁 Run 行，若仍 `pinned_route_id=$old` 则条件更新为 B、写 `cache_affinity_broken` / `fallback_route_switch` 并把 Attempt 标为 `streaming`（失败则不提交流）；**非流式路径**仅在校验完整 usage 后于 `settleSuccess` 同一事务内原子条件切换 pin，usage 不完整返 502 时绝不改变 pin。
    - 已在旧 route 上提交/在途的 Step 允许完成并记录 `concurrent_old_route_step`；B 提交之后的新 Step 使用新 pin。若 pin CAS 失败（另一 fallback 先改），当前 Step 正常完成并记录 `pin_race_lost`，最终 pin 仍为之后新 Step 的唯一权威。
    - 允许回退=false 且 pin 不可用 → 503。
 5. **能力与显式路由**：请求显式指定不同别名/route → `409 run_route_pinned`；能力不匹配 → `409 run_route_incompatible`；要换 route 必须取消后新建 Run。

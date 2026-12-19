@@ -11,6 +11,7 @@ import com.runledger.pricing.PricingEngine.ReserveBreakdown;
 import com.runledger.protocol.CanonicalJson;
 import com.runledger.protocol.CanonicalUsage;
 import com.runledger.protocol.ChatStreamAssembler.AssembledToolCall;
+import com.runledger.routing.RouteHealthTracker;
 import com.runledger.security.CryptoService;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataAccessException;
@@ -47,6 +48,7 @@ public class LedgerService {
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
     private final ControlPlaneService controlPlane;
+    private final RouteHealthTracker routeHealth;
     private final CryptoService crypto;
     private final RunLedgerProperties props;
 
@@ -54,11 +56,13 @@ public class LedgerService {
             @Qualifier("jdbcClient") JdbcClient jdbc,
             @Qualifier("ledgerTransactionTemplate") TransactionTemplate tx,
             ControlPlaneService controlPlane,
+            RouteHealthTracker routeHealth,
             CryptoService crypto,
             RunLedgerProperties props) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.controlPlane = controlPlane;
+        this.routeHealth = routeHealth;
         this.crypto = crypto;
         this.props = props;
     }
@@ -98,6 +102,8 @@ public class LedgerService {
             UUID attemptId,
             int attemptNo,
             RouteSnapshot route,
+            UUID runPinnedRouteId,
+            PolicySnapshot policy,
             int requestedMaxOutputTokens,
             int effectiveMaxOutputTokens,
             boolean outputClamped,
@@ -118,6 +124,18 @@ public class LedgerService {
             long cacheSavedMicros,
             boolean loopSuspected,
             boolean loopBlocked) {
+    }
+
+    public enum DispatchResult {
+        DISPATCHING,
+        RUN_CANCELLED,
+        RUN_EXPIRED,
+        NOT_DISPATCHABLE
+    }
+
+    public sealed interface FailoverTransitionResult permits FailoverTransitionResult.Admitted, FailoverTransitionResult.Denied {
+        record Admitted(AdmittedAttempt attempt) implements FailoverTransitionResult {}
+        record Denied(ApiError error) implements FailoverTransitionResult {}
     }
 
     // -----------------------------------------------------------------------
@@ -175,9 +193,7 @@ public class LedgerService {
                     503, "no_candidates", "Routing policy has no configured routes",
                     "runledger_error", null, true, null));
         }
-        RouteSnapshot preselected = preRun.pinnedRouteId() != null
-                ? controlPlane.getRouteSnapshot(preRun.pinnedRouteId())
-                : controlPlane.getRouteSnapshot(policy.candidateRouteIds().getFirst());
+        RouteSnapshot preselected = selectInitialRoute(preRun.pinnedRouteId(), policy);
 
         for (int pinRetry = 0; pinRetry <= MAX_PIN_CACHE_RETRIES; pinRetry++) {
             final RouteSnapshot selectedForTx = preselected;
@@ -215,8 +231,27 @@ public class LedgerService {
                     checkRunAdmissible(run, now, true);
 
                     // 3) Atomic route pin resolution via Run row lock (ADR-0006).
+                    //    If pinned route is currently circuit-open and allowFallback=true, dispatch on
+                    //    the preselected healthy fallback WITHOUT mutating pinned_route_id until commit!
                     boolean newlyPinned = run.pinnedRouteId() == null;
-                    UUID effectiveRouteId = newlyPinned ? selectedForTx.id() : run.pinnedRouteId();
+                    UUID effectiveRouteId;
+                    UUID pinToPersist;
+                    String cacheDomainToPersist;
+                    if (newlyPinned) {
+                        effectiveRouteId = selectedForTx.id();
+                        pinToPersist = selectedForTx.id();
+                        cacheDomainToPersist = selectedForTx.cacheDomain();
+                    } else if (!selectedForTx.id().equals(run.pinnedRouteId())
+                            && policy.allowFallback()
+                            && routeHealth.isCircuitOpen(run.pinnedRouteId())) {
+                        effectiveRouteId = selectedForTx.id();
+                        pinToPersist = run.pinnedRouteId();
+                        cacheDomainToPersist = run.cacheDomain();
+                    } else {
+                        effectiveRouteId = run.pinnedRouteId();
+                        pinToPersist = run.pinnedRouteId();
+                        cacheDomainToPersist = run.cacheDomain();
+                    }
                     RouteSnapshot effectiveRoute = effectiveRouteId.equals(selectedForTx.id())
                             ? selectedForTx
                             : controlPlane.getCachedRouteSnapshot(effectiveRouteId)
@@ -234,17 +269,20 @@ public class LedgerService {
                     String updatedMetadataJson = updateToolsHashMetadata(run.metadataJson(), cmd.toolsSchemaHash());
                     boolean toolsSchemaChanged = detectToolsHashChanged(run.metadataJson(), cmd.toolsSchemaHash());
 
+                    Instant refreshedIdle = computeRefreshedIdleExpiry(run, now);
                     jdbc.sql("""
                             UPDATE runs
                             SET steps_admitted = steps_admitted + 1,
                                 last_active_at = now(),
+                                idle_expires_at = COALESCE(:idleExpiresAt, idle_expires_at),
                                 pinned_route_id = COALESCE(pinned_route_id, :routeId),
                                 cache_domain = COALESCE(cache_domain, :cacheDomain),
                                 metadata = CAST(:metadata AS jsonb)
                             WHERE id = :runId
                             """)
-                            .param("routeId", effectiveRoute.id())
-                            .param("cacheDomain", effectiveRoute.cacheDomain())
+                            .param("idleExpiresAt", refreshedIdle == null ? null : Timestamp.from(refreshedIdle))
+                            .param("routeId", pinToPersist)
+                            .param("cacheDomain", cacheDomainToPersist)
                             .param("metadata", updatedMetadataJson)
                             .param("runId", run.id())
                             .update();
@@ -276,7 +314,7 @@ public class LedgerService {
                     String loopSignal = buildLoopWarnSignal(run);
                     long remainingSteps = Math.max(0, run.maxSteps() - (run.stepsAdmitted() + 1));
                     return new AdmittedAttempt(
-                            run.id(), stepId, attemptId, 1, effectiveRoute,
+                            run.id(), stepId, attemptId, 1, effectiveRoute, pinToPersist, policy,
                             requestedOut, outcome.effectiveMaxOutputTokens(), outcome.clamped(),
                             outcome.reserve(), run.captureResponse(), loopSignal,
                             remainingSteps, outcome.runRemainingAfterReserveMicros(),
@@ -365,11 +403,7 @@ public class LedgerService {
                         "Step exceeded max_attempts (" + policy.maxAttempts() + "); start a new step"));
             }
 
-            UUID routeId = run.pinnedRouteId() != null
-                    ? run.pinnedRouteId()
-                    : policy.candidateRouteIds().getFirst();
-            RouteSnapshot route = controlPlane.getCachedRouteSnapshot(routeId)
-                    .orElseGet(() -> controlPlane.getRouteSnapshot(routeId));
+            RouteSnapshot route = selectInitialRoute(run.pinnedRouteId(), policy);
             if (inTokensBound > route.maxInputTokens()) {
                 throw new LedgerException(new ApiError(
                         422, "max_input_tokens_exceeded",
@@ -377,6 +411,16 @@ public class LedgerService {
                                 + ") exceed route max_input_tokens (" + route.maxInputTokens() + ")",
                         "invalid_request_error", "messages", false, null));
             }
+            Instant refreshedIdle = computeRefreshedIdleExpiry(run, now);
+            jdbc.sql("""
+                    UPDATE runs
+                    SET last_active_at = now(),
+                        idle_expires_at = COALESCE(:idleExpiresAt, idle_expires_at)
+                    WHERE id = :runId
+                    """)
+                    .param("idleExpiresAt", refreshedIdle == null ? null : Timestamp.from(refreshedIdle))
+                    .param("runId", run.id())
+                    .update();
             int clampedCap = Math.min(requestedOut, route.maxOutputTokens());
 
             // 4) Reserve bound accounts in the SAME transaction; failure rolls back Step to retryable_failed!
@@ -395,6 +439,7 @@ public class LedgerService {
             long remainingSteps = Math.max(0, run.maxSteps() - run.stepsAdmitted());
             return new AdmittedAttempt(
                     run.id(), stepId, attemptId, nextAttemptNo, route,
+                    run.pinnedRouteId() != null ? run.pinnedRouteId() : route.id(), policy,
                     requestedOut, outcome.effectiveMaxOutputTokens(), outcome.clamped(),
                     outcome.reserve(), run.captureResponse(), loopSignal,
                     remainingSteps, outcome.runRemainingAfterReserveMicros(),
@@ -403,8 +448,498 @@ public class LedgerService {
     }
 
     // -----------------------------------------------------------------------
+    // 3b. Pre-commit failover admission & conditional pin-switch commit (ADR-0006)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Atomically finalizes a pre-commit failed Attempt AND either admits the next fallback candidate
+     * or finalizes the Step in a SINGLE PostgreSQL transaction (eliminates any orphan
+     * {@code in_progress} Step window on crash or DB error, P1-2).
+     *
+     * <p>Uses a transaction savepoint before candidate reservation so a partial multi-tier
+     * reservation failure rolls back ONLY the new candidate attempt while still committing the
+     * previous Attempt's settlement and finalizing {@code steps.state}.</p>
+     */
+    public FailoverTransitionResult transitionToFallbackAttempt(
+            UUID runId,
+            UUID stepId,
+            UUID failedAttemptId,
+            boolean definiteRetryable,
+            String errorClass,
+            Integer upstreamStatus,
+            Instant resolveAfter,
+            UUID fallbackRouteId,
+            int inTokensBound,
+            Integer clientMaxOutputTokens) {
+        RunHeader preRun = loadRunHeader(runId);
+        PolicySnapshot policy = controlPlane.getPolicySnapshot(preRun.policyId());
+        RouteSnapshot fallbackRoute = controlPlane.getRouteSnapshot(fallbackRouteId);
+        int requestedOut = resolveRequestedOutputTokens(clientMaxOutputTokens, policy);
+
+        return executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            AttemptRow failedAttempt = lockAttemptForUpdate(failedAttemptId);
+            if (!isActiveAttemptState(failedAttempt.state())) {
+                return new FailoverTransitionResult.Denied(ApiError.terminalConflict(
+                        "attempt_already_transitioned",
+                        "Previous attempt was already transitioned before failover"));
+            }
+
+            // 1) Finalize the failed Attempt inside this transaction (kept even if fallback is denied).
+            if (definiteRetryable) {
+                releaseAttemptReservationInTx(run, stepId, failedAttempt, errorClass, upstreamStatus);
+            } else {
+                markAttemptUnknownHoldInTx(run, stepId, failedAttempt, resolveAfter, errorClass);
+            }
+
+            // 2) Try admitting the fallback candidate behind a savepoint so partial reservations roll back cleanly.
+            Object sp = status.createSavepoint();
+            try {
+                Instant now = Instant.now();
+                checkRunAdmissible(run, now, false);
+
+                String stepState = jdbc.sql("SELECT state FROM steps WHERE id = :stepId")
+                        .param("stepId", stepId)
+                        .query(String.class)
+                        .single();
+                if (!"in_progress".equals(stepState)) {
+                    throw new LedgerException(ApiError.terminalConflict(
+                            "step_not_in_progress", "Cannot failover step in state " + stepState));
+                }
+
+                if (inTokensBound > fallbackRoute.maxInputTokens()) {
+                    throw new LedgerException(new ApiError(
+                            422, "max_input_tokens_exceeded",
+                            "Estimated input tokens exceed fallback route max_input_tokens",
+                            "invalid_request_error", "messages", false, null));
+                }
+
+                int priorAttempts = jdbc.sql("SELECT COALESCE(MAX(attempt_no), 0) FROM attempts WHERE step_id = :stepId")
+                        .param("stepId", stepId)
+                        .query(Integer.class)
+                        .single();
+                int nextAttemptNo = priorAttempts + 1;
+                if (nextAttemptNo > policy.maxAttempts()) {
+                    throw new LedgerException(ApiError.terminalConflict(
+                            "max_attempts_exceeded", "Step exceeded max_attempts during failover"));
+                }
+
+                int clampedCap = Math.min(requestedOut, fallbackRoute.maxOutputTokens());
+                ReservationOutcome outcome = reserveBoundAccounts(run, policy, fallbackRoute, inTokensBound, clampedCap);
+
+                Instant refreshedIdle = computeRefreshedIdleExpiry(run, now);
+                jdbc.sql("""
+                        UPDATE runs
+                        SET last_active_at = now(),
+                            idle_expires_at = COALESCE(:idleExpiresAt, idle_expires_at)
+                        WHERE id = :runId
+                        """)
+                        .param("idleExpiresAt", refreshedIdle == null ? null : Timestamp.from(refreshedIdle))
+                        .param("runId", run.id())
+                        .update();
+
+                UUID attemptId = UUID.randomUUID();
+                Instant attemptDeadline = minInstant(
+                        now.plusMillis(policy.perAttemptTimeoutMs()), run.deadlineAt());
+                Instant leaseExpiresAt = now.plusSeconds(props.getLease().getTtlSeconds());
+                insertAttemptAndReserveLedger(
+                        run, stepId, attemptId, nextAttemptNo, fallbackRoute,
+                        inTokensBound, requestedOut, outcome.effectiveMaxOutputTokens(),
+                        outcome.reserve().totalReserveMicros(), attemptDeadline, leaseExpiresAt);
+
+                status.releaseSavepoint(sp);
+                String loopSignal = buildLoopWarnSignal(run);
+                long remainingSteps = Math.max(0, run.maxSteps() - run.stepsAdmitted());
+                return new FailoverTransitionResult.Admitted(new AdmittedAttempt(
+                        run.id(), stepId, attemptId, nextAttemptNo, fallbackRoute,
+                        run.pinnedRouteId(), policy,
+                        requestedOut, outcome.effectiveMaxOutputTokens(), outcome.clamped(),
+                        outcome.reserve(), run.captureResponse(), loopSignal,
+                        remainingSteps, outcome.runRemainingAfterReserveMicros(),
+                        attemptDeadline, policy.firstSemanticTimeoutMs(), policy.idleChunkTimeoutMs()));
+            } catch (LedgerException denied) {
+                status.rollbackToSavepoint(sp);
+                status.releaseSavepoint(sp);
+                boolean allowRetry = definiteRetryable && denied.apiError().httpStatus() != 409;
+                finalizeStepStateInTx(stepId, allowRetry);
+                return new FailoverTransitionResult.Denied(denied.apiError());
+            }
+        }));
+    }
+
+    /**
+     * Short pre-commit transaction executed right before writing HTTP 200 / first semantic output
+     * when a streaming fallback candidate reaches commit (ADR-0006 §4). Conditionally updates
+     * {@code runs.pinned_route_id} and records {@code fallback_route_switch},
+     * {@code cache_affinity_broken}, {@code concurrent_old_route_step}, or {@code pin_race_lost}.
+     */
+    public boolean commitWithOptionalPinSwitch(
+            UUID runId,
+            UUID stepId,
+            UUID attemptId,
+            UUID expectedOldPinRouteId,
+            RouteSnapshot committedRoute,
+            boolean markStreamingState) {
+        return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            AttemptRow attempt = lockAttemptForUpdate(attemptId);
+            if (!isActiveAttemptState(attempt.state())) {
+                return false;
+            }
+            if (markStreamingState) {
+                Instant nextLease = Instant.now().plusSeconds(props.getLease().getTtlSeconds());
+                int updated = jdbc.sql("""
+                        UPDATE attempts
+                        SET state = 'streaming',
+                            first_semantic_at = COALESCE(first_semantic_at, now()),
+                            lease_expires_at = :leaseExpires
+                        WHERE id = :id
+                          AND state IN ('dispatching', 'prelude')
+                          AND lease_owner = :owner
+                        """)
+                        .param("id", attemptId)
+                        .param("leaseExpires", Timestamp.from(nextLease))
+                        .param("owner", props.getLease().getOwnerId())
+                        .update();
+                if (updated != 1) {
+                    return false;
+                }
+            }
+            applyConditionalPinSwitchInTx(run, stepId, attemptId, expectedOldPinRouteId, committedRoute);
+            return true;
+        })));
+    }
+
+    private void applyConditionalPinSwitchInTx(
+            RunRow run,
+            UUID stepId,
+            UUID attemptId,
+            UUID expectedOldPinRouteId,
+            RouteSnapshot committedRoute) {
+        if (committedRoute == null) {
+            return;
+        }
+        UUID currentPin = run.pinnedRouteId();
+        UUID newRouteId = committedRoute.id();
+        if (currentPin != null && !currentPin.equals(newRouteId)) {
+            if (expectedOldPinRouteId != null && expectedOldPinRouteId.equals(currentPin)) {
+                int concurrentOld = jdbc.sql("""
+                        SELECT COUNT(*) FROM attempts
+                        WHERE run_id = :runId
+                          AND id <> :attemptId
+                          AND route_id = :oldRoute
+                          AND state IN ('dispatching', 'prelude', 'streaming')
+                        """)
+                        .param("runId", run.id())
+                        .param("attemptId", attemptId)
+                        .param("oldRoute", currentPin)
+                        .query(Integer.class)
+                        .single();
+
+                jdbc.sql("""
+                        UPDATE runs
+                        SET pinned_route_id = :newRouteId,
+                            cache_domain = :newDomain
+                        WHERE id = :runId AND pinned_route_id = :oldRouteId
+                        """)
+                        .param("newRouteId", newRouteId)
+                        .param("newDomain", committedRoute.cacheDomain())
+                        .param("runId", run.id())
+                        .param("oldRouteId", currentPin)
+                        .update();
+
+                insertRunEvent(run.id(), stepId, attemptId, "fallback_route_switch",
+                        Map.of("from_route_id", currentPin.toString(),
+                                "to_route_id", newRouteId.toString(),
+                                "to_cache_domain", committedRoute.cacheDomain()));
+                insertRunEvent(run.id(), stepId, attemptId, "cache_affinity_broken",
+                        Map.of("from_cache_domain", run.cacheDomain() == null ? "" : run.cacheDomain(),
+                                "to_cache_domain", committedRoute.cacheDomain()));
+                if (concurrentOld > 0) {
+                    insertRunEvent(run.id(), stepId, attemptId, "concurrent_old_route_step",
+                            Map.of("old_route_id", currentPin.toString(), "count", concurrentOld));
+                }
+            } else {
+                insertRunEvent(run.id(), stepId, attemptId, "pin_race_lost",
+                        Map.of("current_pin_route_id", currentPin.toString(),
+                                "attempt_route_id", newRouteId.toString()));
+            }
+        }
+    }
+
+    public void finalizeStepAfterFallbackDenied(UUID runId, UUID stepId, boolean allowRetryIfNoAmbiguous) {
+        executeWithDeadlockRetry(() -> tx.execute(status -> {
+            lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            int priorAmbiguous = jdbc.sql("""
+                    SELECT COUNT(*) FROM attempts
+                    WHERE step_id = :stepId AND state IN ('unknown_hold', 'unknown_charged')
+                    """)
+                    .param("stepId", stepId)
+                    .query(Integer.class)
+                    .single();
+            if (allowRetryIfNoAmbiguous && priorAmbiguous == 0) {
+                jdbc.sql("""
+                        UPDATE steps
+                        SET state = 'retryable_failed', updated_at = now(), completed_at = NULL
+                        WHERE id = :stepId AND state = 'in_progress'
+                        """)
+                        .param("stepId", stepId)
+                        .update();
+            } else {
+                jdbc.sql("""
+                        UPDATE steps
+                        SET state = 'failed', updated_at = now(), completed_at = now()
+                        WHERE id = :stepId AND state = 'in_progress'
+                        """)
+                        .param("stepId", stepId)
+                        .update();
+            }
+            return null;
+        }));
+    }
+
+    public boolean markRunExpired(UUID runId, String reason) {
+        return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            if (!"active".equals(run.state())) {
+                return false;
+            }
+            Instant now = Instant.now();
+            if ("deadline_expired".equals(reason)) {
+                if (run.deadlineAt().isAfter(now)) {
+                    return false;
+                }
+            } else if ("idle_expired".equals(reason)) {
+                if (run.idleExpiresAt() == null || run.idleExpiresAt().isAfter(now)) {
+                    return false;
+                }
+                int activeOrUnknown = jdbc.sql("""
+                        SELECT COUNT(*) FROM attempts
+                        WHERE run_id = :runId
+                          AND state IN ('reserved', 'dispatching', 'prelude', 'streaming', 'unknown_hold')
+                        """)
+                        .param("runId", runId)
+                        .query(Integer.class)
+                        .single();
+                if (activeOrUnknown > 0) {
+                    return false;
+                }
+            }
+            jdbc.sql("""
+                    UPDATE runs SET state = 'expired', closed_at = now()
+                    WHERE id = :runId AND state = 'active'
+                    """)
+                    .param("runId", runId)
+                    .update();
+            insertRunEvent(runId, null, null, reason, Map.of());
+            jdbc.sql("SELECT pg_notify('run_events', :payload)")
+                    .param("payload", "cancel:" + runId)
+                    .query(String.class)
+                    .optional();
+            return true;
+        })));
+    }
+
+    private RouteSnapshot selectInitialRoute(UUID pinnedRouteId, PolicySnapshot policy) {
+        if (pinnedRouteId != null) {
+            if (routeHealth.isAvailable(pinnedRouteId)) {
+                return controlPlane.getRouteSnapshot(pinnedRouteId);
+            }
+            if (!policy.allowFallback()) {
+                throw new LedgerException(new ApiError(
+                        503, "route_unavailable",
+                        "Pinned route is circuit-open and policy disallows fallback",
+                        "runledger_error", null, true, 1L));
+            }
+            for (UUID candidate : policy.candidateRouteIds()) {
+                if (!candidate.equals(pinnedRouteId) && routeHealth.isAvailable(candidate)) {
+                    return controlPlane.getRouteSnapshot(candidate);
+                }
+            }
+            throw new LedgerException(new ApiError(
+                    503, "no_healthy_candidates",
+                    "Pinned route and all fallback candidates are currently unavailable",
+                    "runledger_error", null, true, 1L));
+        }
+        for (UUID candidate : policy.candidateRouteIds()) {
+            if (routeHealth.isAvailable(candidate)) {
+                return controlPlane.getRouteSnapshot(candidate);
+            }
+        }
+        throw new LedgerException(new ApiError(
+                503, "no_healthy_candidates",
+                "All routing policy candidates are currently unavailable",
+                "runledger_error", null, true, 1L));
+    }
+
+    // -----------------------------------------------------------------------
     // 4. Active Attempt state transitions & lease renewal (checked row-count)
     // -----------------------------------------------------------------------
+
+    /**
+     * Sweeper-only CAS recovery for an expired {@code reserved} Attempt (P1-1, ADR-0005).
+     * Re-verifies {@code state = 'reserved'} AND {@code lease_expires_at < leaseCutoff} inside
+     * the locked transaction ({@code FOR UPDATE SKIP LOCKED}) so a live controller that renewed
+     * its lease or advanced to {@code dispatching} can never be wrongly released.
+     */
+    public boolean sweepReleaseExpiredReservedAttempt(
+            UUID runId, UUID stepId, UUID attemptId, Instant leaseCutoff) {
+        return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            Optional<AttemptLeaseRow> opt = lockAttemptForUpdateSkipLocked(attemptId);
+            if (opt.isEmpty()) {
+                return false;
+            }
+            AttemptLeaseRow attempt = opt.get();
+            if (!"reserved".equals(attempt.state())
+                    || attempt.leaseExpiresAt() == null
+                    || !attempt.leaseExpiresAt().isBefore(leaseCutoff)) {
+                return false;
+            }
+            releaseAttemptReservationInTx(run, stepId, attempt.toAttemptRow(), "crash_before_dispatch", null);
+            finalizeStepStateInTx(stepId, true);
+            return true;
+        })));
+    }
+
+    /**
+     * Sweeper-only CAS recovery for an expired dispatched Attempt ({@code dispatching/prelude/streaming},
+     * P1-1, ADR-0005). Re-verifies active dispatched state AND {@code lease_expires_at < leaseCutoff}
+     * inside the locked transaction ({@code FOR UPDATE SKIP LOCKED}) so a live streaming request that
+     * renewed its lease is never falsely transitioned to {@code unknown_hold}.
+     */
+    public boolean sweepMarkExpiredActiveAttemptUnknown(
+            UUID runId, UUID stepId, UUID attemptId, Instant leaseCutoff, long resolveGraceSeconds) {
+        return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            Optional<AttemptLeaseRow> opt = lockAttemptForUpdateSkipLocked(attemptId);
+            if (opt.isEmpty()) {
+                return false;
+            }
+            AttemptLeaseRow attempt = opt.get();
+            boolean dispatchedActive = "dispatching".equals(attempt.state())
+                    || "prelude".equals(attempt.state())
+                    || "streaming".equals(attempt.state());
+            if (!dispatchedActive
+                    || attempt.leaseExpiresAt() == null
+                    || !attempt.leaseExpiresAt().isBefore(leaseCutoff)) {
+                return false;
+            }
+            Instant now = Instant.now();
+            Instant base = attempt.deadlineAt().isAfter(now) ? attempt.deadlineAt() : now;
+            Instant resolveAfter = base.plusSeconds(resolveGraceSeconds);
+            markAttemptUnknownHoldInTx(run, stepId, attempt.toAttemptRow(), resolveAfter, "lease_expired_crash");
+            finalizeStepIfNoActiveAttemptsInTx(stepId);
+            return true;
+        })));
+    }
+
+    /**
+     * Sweeper-only CAS resolution for a due {@code unknown_hold} Attempt ({@code resolve_after <= now()}
+     * checked under {@code FOR UPDATE SKIP LOCKED}).
+     */
+    public boolean sweepResolveDueUnknown(UUID runId, UUID stepId, UUID attemptId) {
+        return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            Optional<Long> held = jdbc.sql("""
+                    SELECT reserved_micros
+                    FROM attempts
+                    WHERE id = :attemptId
+                      AND state = 'unknown_hold'
+                      AND resolve_after <= now()
+                    FOR UPDATE SKIP LOCKED
+                    """)
+                    .param("attemptId", attemptId)
+                    .query(Long.class)
+                    .optional();
+            if (held.isEmpty()) {
+                return false;
+            }
+            return resolveUnknownLockedInTx(run, stepId, attemptId);
+        })));
+    }
+
+    /**
+     * Reconciles an orphan {@code steps.state = 'in_progress'} row that has zero active attempts
+     * (P1-2, docs/02 §6.3.2): guarantees a Step can never stay stuck in {@code in_progress} after
+     * a crash between Attempt transitions.
+     */
+    public boolean reconcileOrphanInProgressStep(UUID runId, UUID stepId) {
+        return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
+            lockRunForUpdate(runId);
+            Optional<String> stepState = jdbc.sql("""
+                    SELECT state FROM steps WHERE id = :stepId FOR UPDATE SKIP LOCKED
+                    """)
+                    .param("stepId", stepId)
+                    .query(String.class)
+                    .optional();
+            if (stepState.isEmpty() || !"in_progress".equals(stepState.get())) {
+                return false;
+            }
+            int activeAttempts = jdbc.sql("""
+                    SELECT COUNT(*) FROM attempts
+                    WHERE step_id = :stepId
+                      AND state IN ('reserved', 'dispatching', 'prelude', 'streaming')
+                    """)
+                    .param("stepId", stepId)
+                    .query(Integer.class)
+                    .single();
+            if (activeAttempts > 0) {
+                return false;
+            }
+            int succeededAttempts = jdbc.sql("""
+                    SELECT COUNT(*) FROM attempts
+                    WHERE step_id = :stepId AND state = 'succeeded'
+                    """)
+                    .param("stepId", stepId)
+                    .query(Integer.class)
+                    .single();
+            if (succeededAttempts > 0) {
+                jdbc.sql("UPDATE steps SET state = 'succeeded', updated_at = now(), completed_at = now() WHERE id = :id")
+                        .param("id", stepId)
+                        .update();
+                return true;
+            }
+            int ambiguousAttempts = jdbc.sql("""
+                    SELECT COUNT(*) FROM attempts
+                    WHERE step_id = :stepId AND state IN ('unknown_hold', 'unknown_charged')
+                    """)
+                    .param("stepId", stepId)
+                    .query(Integer.class)
+                    .single();
+            Optional<String> lastStateAndClass = jdbc.sql("""
+                    SELECT state || ':' || COALESCE(error_class, '')
+                    FROM attempts
+                    WHERE step_id = :stepId
+                    ORDER BY attempt_no DESC
+                    LIMIT 1
+                    """)
+                    .param("stepId", stepId)
+                    .query(String.class)
+                    .optional();
+            boolean lastWasRetryablePreCommit = lastStateAndClass.map(s ->
+                    s.equals("failed_pre_commit:upstream_429")
+                            || s.equals("failed_pre_commit:connect_failed")
+                            || s.equals("failed_pre_commit:crash_before_dispatch"))
+                    .orElse(false);
+            if (ambiguousAttempts == 0 && lastWasRetryablePreCommit) {
+                jdbc.sql("UPDATE steps SET state = 'retryable_failed', updated_at = now(), completed_at = NULL WHERE id = :id")
+                        .param("id", stepId)
+                        .update();
+            } else {
+                jdbc.sql("UPDATE steps SET state = 'failed', updated_at = now(), completed_at = now() WHERE id = :id")
+                        .param("id", stepId)
+                        .update();
+            }
+            return true;
+        })));
+    }
 
     public boolean markDispatching(UUID attemptId) {
         Instant nextLease = Instant.now().plusSeconds(props.getLease().getTtlSeconds());
@@ -418,6 +953,44 @@ public class LedgerService {
                 .param("owner", props.getLease().getOwnerId())
                 .update();
         return updated == 1;
+    }
+
+    /**
+     * Run-aware pre-dispatch transition serialized with {@code cancelRun} / {@code markRunExpired}
+     * via the Run row lock (P2-2). If the Run was cancelled or expired between admission and
+     * dispatch, releases the {@code reserved} Attempt cleanly without contacting upstream!
+     */
+    public DispatchResult markDispatchingChecked(UUID runId, UUID stepId, UUID attemptId) {
+        return executeWithDeadlockRetry(() -> tx.execute(status -> {
+            RunRow run = lockRunForUpdate(runId);
+            lockStepForUpdate(stepId);
+            AttemptRow attempt = lockAttemptForUpdate(attemptId);
+            if (!"reserved".equals(attempt.state())) {
+                return DispatchResult.NOT_DISPATCHABLE;
+            }
+            Instant now = Instant.now();
+            if (!"active".equals(run.state())) {
+                releaseAttemptReservationInTx(run, stepId, attempt, "run_not_active_pre_dispatch", null);
+                finalizeStepStateInTx(stepId, false);
+                return "cancelled".equals(run.state()) ? DispatchResult.RUN_CANCELLED : DispatchResult.RUN_EXPIRED;
+            }
+            if (!run.deadlineAt().isAfter(now)) {
+                releaseAttemptReservationInTx(run, stepId, attempt, "run_expired_pre_dispatch", null);
+                finalizeStepStateInTx(stepId, false);
+                return DispatchResult.RUN_EXPIRED;
+            }
+            Instant nextLease = now.plusSeconds(props.getLease().getTtlSeconds());
+            int updated = jdbc.sql("""
+                    UPDATE attempts
+                    SET state = 'dispatching', lease_expires_at = :leaseExpires
+                    WHERE id = :id AND state = 'reserved' AND lease_owner = :owner
+                    """)
+                    .param("id", attemptId)
+                    .param("leaseExpires", Timestamp.from(nextLease))
+                    .param("owner", props.getLease().getOwnerId())
+                    .update();
+            return updated == 1 ? DispatchResult.DISPATCHING : DispatchResult.NOT_DISPATCHABLE;
+        }));
     }
 
     public boolean markPrelude(UUID attemptId) {
@@ -477,6 +1050,23 @@ public class LedgerService {
             CanonicalUsage usage,
             Map<String, Object> rawUsage,
             List<AssembledToolCall> toolCalls) {
+        return settleSuccess(runId, stepId, attemptId, usage, rawUsage, toolCalls, null, null);
+    }
+
+    /**
+     * Atomically settles a succeeded Attempt, evaluates Loop Guard, and (for non-streaming
+     * fallback routes when {@code fallbackRoute != null}) conditionally switches
+     * {@code runs.pinned_route_id} in the SAME transaction ONLY after complete usage is confirmed (P2-1).
+     */
+    public SettlementResult settleSuccess(
+            UUID runId,
+            UUID stepId,
+            UUID attemptId,
+            CanonicalUsage usage,
+            Map<String, Object> rawUsage,
+            List<AssembledToolCall> toolCalls,
+            UUID expectedOldPinRouteId,
+            RouteSnapshot fallbackRoute) {
         return executeWithDeadlockRetry(() -> tx.execute(status -> {
             RunRow run = lockRunForUpdate(runId);
             lockStepForUpdate(stepId);
@@ -484,6 +1074,10 @@ public class LedgerService {
             if (!isActiveAttemptState(attempt.state())) {
                 return new SettlementResult(false, 0, 0, 0,
                         run.loopSuspectedAt() != null, run.loopBlockedAt() != null);
+            }
+
+            if (fallbackRoute != null) {
+                applyConditionalPinSwitchInTx(run, stepId, attemptId, expectedOldPinRouteId, fallbackRoute);
             }
 
             RouteSnapshot route = controlPlane.getRouteSnapshot(attempt.routeId());
@@ -552,9 +1146,6 @@ public class LedgerService {
         }));
     }
 
-    /**
-     * Releases full reservation for definite-not-billed pre-commit failure (429 / connection refused / 4xx).
-     */
     public boolean settlePreCommitRelease(
             UUID runId,
             UUID stepId,
@@ -562,6 +1153,22 @@ public class LedgerService {
             boolean retryable,
             String errorClass,
             Integer upstreamStatus) {
+        return settlePreCommitRelease(runId, stepId, attemptId, retryable, errorClass, upstreamStatus, true);
+    }
+
+    /**
+     * Releases full reservation for definite-not-billed pre-commit failure (429 / connection refused / 4xx).
+     * When {@code finalizeStep} is {@code false}, keeps {@code steps.state = 'in_progress'} so the
+     * failover loop can immediately admit the next candidate Attempt.
+     */
+    public boolean settlePreCommitRelease(
+            UUID runId,
+            UUID stepId,
+            UUID attemptId,
+            boolean retryable,
+            String errorClass,
+            Integer upstreamStatus,
+            boolean finalizeStep) {
         return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
             RunRow run = lockRunForUpdate(runId);
             lockStepForUpdate(stepId);
@@ -569,65 +1176,74 @@ public class LedgerService {
             if (!isActiveAttemptState(attempt.state())) {
                 return false;
             }
-            long reserved = attempt.reservedMicros();
-            for (UUID accountId : boundAccountIdsInOrder(run)) {
-                jdbc.sql("""
-                        UPDATE budget_accounts
-                        SET reserved_micros = reserved_micros - :reserved,
-                            version = version + 1
-                        WHERE id = :accountId
-                        """)
-                        .param("reserved", reserved)
-                        .param("accountId", accountId)
-                        .update();
-                insertLedgerEntry(accountId, runId, stepId, attemptId,
-                        "release", reserved, "release:" + attemptId,
-                        Map.of("reason", "pre_commit_release", "error_class", errorClass));
-            }
-
-            jdbc.sql("""
-                    UPDATE attempts
-                    SET state = 'failed_pre_commit',
-                        cost_micros = 0,
-                        error_class = :errorClass,
-                        upstream_status = :upstreamStatus,
-                        lease_expires_at = NULL,
-                        finished_at = now()
-                    WHERE id = :attemptId
-                    """)
-                    .param("errorClass", errorClass)
-                    .param("upstreamStatus", upstreamStatus)
-                    .param("attemptId", attemptId)
-                    .update();
-
-            int priorAmbiguous = jdbc.sql("""
-                    SELECT COUNT(*) FROM attempts
-                    WHERE step_id = :stepId AND state IN ('unknown_hold', 'unknown_charged')
-                    """)
-                    .param("stepId", stepId)
-                    .query(Integer.class)
-                    .single();
-            boolean canRetry = retryable && priorAmbiguous == 0;
-            if (canRetry) {
-                // V2 migration: retryable_failed is non-terminal so completed_at stays NULL.
-                jdbc.sql("""
-                        UPDATE steps
-                        SET state = 'retryable_failed', updated_at = now(), completed_at = NULL
-                        WHERE id = :stepId
-                        """)
-                        .param("stepId", stepId)
-                        .update();
-            } else {
-                jdbc.sql("""
-                        UPDATE steps
-                        SET state = 'failed', updated_at = now(), completed_at = now()
-                        WHERE id = :stepId
-                        """)
-                        .param("stepId", stepId)
-                        .update();
+            releaseAttemptReservationInTx(run, stepId, attempt, errorClass, upstreamStatus);
+            if (finalizeStep) {
+                finalizeStepStateInTx(stepId, retryable);
             }
             return true;
         })));
+    }
+
+    private void releaseAttemptReservationInTx(
+            RunRow run, UUID stepId, AttemptRow attempt, String errorClass, Integer upstreamStatus) {
+        long reserved = attempt.reservedMicros();
+        for (UUID accountId : boundAccountIdsInOrder(run)) {
+            jdbc.sql("""
+                    UPDATE budget_accounts
+                    SET reserved_micros = reserved_micros - :reserved,
+                        version = version + 1
+                    WHERE id = :accountId
+                    """)
+                    .param("reserved", reserved)
+                    .param("accountId", accountId)
+                    .update();
+            insertLedgerEntry(accountId, run.id(), stepId, attempt.id(),
+                    "release", reserved, "release:" + attempt.id(),
+                    Map.of("reason", "pre_commit_release", "error_class", errorClass));
+        }
+
+        jdbc.sql("""
+                UPDATE attempts
+                SET state = 'failed_pre_commit',
+                    cost_micros = 0,
+                    error_class = :errorClass,
+                    upstream_status = :upstreamStatus,
+                    lease_expires_at = NULL,
+                    finished_at = now()
+                WHERE id = :attemptId
+                """)
+                .param("errorClass", errorClass)
+                .param("upstreamStatus", upstreamStatus)
+                .param("attemptId", attempt.id())
+                .update();
+    }
+
+    private void finalizeStepStateInTx(UUID stepId, boolean retryable) {
+        int priorAmbiguous = jdbc.sql("""
+                SELECT COUNT(*) FROM attempts
+                WHERE step_id = :stepId AND state IN ('unknown_hold', 'unknown_charged')
+                """)
+                .param("stepId", stepId)
+                .query(Integer.class)
+                .single();
+        boolean canRetry = retryable && priorAmbiguous == 0;
+        if (canRetry) {
+            jdbc.sql("""
+                    UPDATE steps
+                    SET state = 'retryable_failed', updated_at = now(), completed_at = NULL
+                    WHERE id = :stepId
+                    """)
+                    .param("stepId", stepId)
+                    .update();
+        } else {
+            jdbc.sql("""
+                    UPDATE steps
+                    SET state = 'failed', updated_at = now(), completed_at = now()
+                    WHERE id = :stepId
+                    """)
+                    .param("stepId", stepId)
+                    .update();
+        }
     }
 
     /**
@@ -719,57 +1335,65 @@ public class LedgerService {
             if (!isActiveAttemptState(attempt.state())) {
                 return false;
             }
-            long reserved = attempt.reservedMicros();
-            for (UUID accountId : boundAccountIdsInOrder(run)) {
-                jdbc.sql("""
-                        UPDATE budget_accounts
-                        SET reserved_micros = reserved_micros - :reserved,
-                            unknown_held_micros = unknown_held_micros + :reserved,
-                            version = version + 1
-                        WHERE id = :accountId
-                        """)
-                        .param("reserved", reserved)
-                        .param("accountId", accountId)
-                        .update();
-                insertLedgerEntry(accountId, runId, stepId, attemptId,
-                        "unknown_hold", reserved, "unknown_hold:" + attemptId,
-                        Map.of("error_class", errorClass));
-            }
-
-            jdbc.sql("""
-                    UPDATE attempts
-                    SET state = 'unknown_hold',
-                        resolve_after = :resolveAfter,
-                        error_class = :errorClass,
-                        lease_expires_at = NULL
-                    WHERE id = :attemptId
-                    """)
-                    .param("resolveAfter", Timestamp.from(resolveAfter))
-                    .param("errorClass", errorClass)
-                    .param("attemptId", attemptId)
-                    .update();
-
+            markAttemptUnknownHoldInTx(run, stepId, attempt, resolveAfter, errorClass);
             if (markStepFailedIfNoActive) {
-                int activeOthers = jdbc.sql("""
-                        SELECT COUNT(*) FROM attempts
-                        WHERE step_id = :stepId
-                          AND state IN ('reserved', 'dispatching', 'prelude', 'streaming')
-                        """)
-                        .param("stepId", stepId)
-                        .query(Integer.class)
-                        .single();
-                if (activeOthers == 0) {
-                    jdbc.sql("""
-                            UPDATE steps
-                            SET state = 'failed', updated_at = now(), completed_at = now()
-                            WHERE id = :stepId AND state = 'in_progress'
-                            """)
-                            .param("stepId", stepId)
-                            .update();
-                }
+                finalizeStepIfNoActiveAttemptsInTx(stepId);
             }
             return true;
         })));
+    }
+
+    private void markAttemptUnknownHoldInTx(
+            RunRow run, UUID stepId, AttemptRow attempt, Instant resolveAfter, String errorClass) {
+        long reserved = attempt.reservedMicros();
+        for (UUID accountId : boundAccountIdsInOrder(run)) {
+            jdbc.sql("""
+                    UPDATE budget_accounts
+                    SET reserved_micros = reserved_micros - :reserved,
+                        unknown_held_micros = unknown_held_micros + :reserved,
+                        version = version + 1
+                    WHERE id = :accountId
+                    """)
+                    .param("reserved", reserved)
+                    .param("accountId", accountId)
+                    .update();
+            insertLedgerEntry(accountId, run.id(), stepId, attempt.id(),
+                    "unknown_hold", reserved, "unknown_hold:" + attempt.id(),
+                    Map.of("error_class", errorClass));
+        }
+
+        jdbc.sql("""
+                UPDATE attempts
+                SET state = 'unknown_hold',
+                    resolve_after = :resolveAfter,
+                    error_class = :errorClass,
+                    lease_expires_at = NULL
+                WHERE id = :attemptId
+                """)
+                .param("resolveAfter", Timestamp.from(resolveAfter))
+                .param("errorClass", errorClass)
+                .param("attemptId", attempt.id())
+                .update();
+    }
+
+    private void finalizeStepIfNoActiveAttemptsInTx(UUID stepId) {
+        int activeOthers = jdbc.sql("""
+                SELECT COUNT(*) FROM attempts
+                WHERE step_id = :stepId
+                  AND state IN ('reserved', 'dispatching', 'prelude', 'streaming')
+                """)
+                .param("stepId", stepId)
+                .query(Integer.class)
+                .single();
+        if (activeOthers == 0) {
+            jdbc.sql("""
+                    UPDATE steps
+                    SET state = 'failed', updated_at = now(), completed_at = now()
+                    WHERE id = :stepId AND state = 'in_progress'
+                    """)
+                    .param("stepId", stepId)
+                    .update();
+        }
     }
 
     /**
@@ -780,61 +1404,48 @@ public class LedgerService {
         return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {
             RunRow run = lockRunForUpdate(runId);
             lockStepForUpdate(stepId);
-
-            Optional<Long> held = jdbc.sql("""
-                    UPDATE attempts
-                    SET state = 'unknown_charged',
-                        cost_micros = reserved_micros,
-                        estimated = true,
-                        settlement_reason = 'unknown_outcome',
-                        lease_expires_at = NULL,
-                        finished_at = now()
-                    WHERE id = :attemptId AND state = 'unknown_hold'
-                    RETURNING reserved_micros
-                    """)
-                    .param("attemptId", attemptId)
-                    .query(Long.class)
-                    .optional();
-
-            if (held.isEmpty()) {
-                return false; // Already resolved or settled — strictly idempotent no-op.
-            }
-            long r = held.get();
-            for (UUID accountId : boundAccountIdsInOrder(run)) {
-                jdbc.sql("""
-                        UPDATE budget_accounts
-                        SET unknown_held_micros = unknown_held_micros - :r,
-                            spent_micros = spent_micros + :r,
-                            version = version + 1
-                        WHERE id = :accountId
-                        """)
-                        .param("r", r)
-                        .param("accountId", accountId)
-                        .update();
-                insertLedgerEntry(accountId, runId, stepId, attemptId,
-                        "unknown_charge", r, "unknown_charge:" + attemptId,
-                        Map.of("reason", "unknown_outcome"));
-            }
-
-            int active = jdbc.sql("""
-                    SELECT COUNT(*) FROM attempts
-                    WHERE step_id = :stepId
-                      AND state IN ('reserved', 'dispatching', 'prelude', 'streaming')
-                    """)
-                    .param("stepId", stepId)
-                    .query(Integer.class)
-                    .single();
-            if (active == 0) {
-                jdbc.sql("""
-                        UPDATE steps
-                        SET state = 'failed', updated_at = now(), completed_at = now()
-                        WHERE id = :stepId AND state = 'in_progress'
-                        """)
-                        .param("stepId", stepId)
-                        .update();
-            }
-            return true;
+            return resolveUnknownLockedInTx(run, stepId, attemptId);
         })));
+    }
+
+    private boolean resolveUnknownLockedInTx(RunRow run, UUID stepId, UUID attemptId) {
+        Optional<Long> held = jdbc.sql("""
+                UPDATE attempts
+                SET state = 'unknown_charged',
+                    cost_micros = reserved_micros,
+                    estimated = true,
+                    settlement_reason = 'unknown_outcome',
+                    lease_expires_at = NULL,
+                    finished_at = now()
+                WHERE id = :attemptId AND state = 'unknown_hold'
+                RETURNING reserved_micros
+                """)
+                .param("attemptId", attemptId)
+                .query(Long.class)
+                .optional();
+
+        if (held.isEmpty()) {
+            return false; // Already resolved or settled — strictly idempotent no-op.
+        }
+        long r = held.get();
+        for (UUID accountId : boundAccountIdsInOrder(run)) {
+            jdbc.sql("""
+                    UPDATE budget_accounts
+                    SET unknown_held_micros = unknown_held_micros - :r,
+                        spent_micros = spent_micros + :r,
+                        version = version + 1
+                    WHERE id = :accountId
+                    """)
+                    .param("r", r)
+                    .param("accountId", accountId)
+                    .update();
+            insertLedgerEntry(accountId, run.id(), stepId, attemptId,
+                    "unknown_charge", r, "unknown_charge:" + attemptId,
+                    Map.of("reason", "unknown_outcome"));
+        }
+
+        finalizeStepIfNoActiveAttemptsInTx(stepId);
+        return true;
     }
 
     // -----------------------------------------------------------------------
@@ -1111,6 +1722,20 @@ public class LedgerService {
             throw new LedgerException(ApiError.terminalConflict(
                     "run_expired", "Run deadline has passed"));
         }
+        if (run.idleExpiresAt() != null && !run.idleExpiresAt().isAfter(now)) {
+            int activeOrUnknown = jdbc.sql("""
+                    SELECT COUNT(*) FROM attempts
+                    WHERE run_id = :runId
+                      AND state IN ('reserved', 'dispatching', 'prelude', 'streaming', 'unknown_hold')
+                    """)
+                    .param("runId", run.id())
+                    .query(Integer.class)
+                    .single();
+            if (activeOrUnknown == 0) {
+                throw new LedgerException(ApiError.terminalConflict(
+                        "run_expired", "Run idle TTL has passed"));
+            }
+        }
         if (run.loopBlockedAt() != null) {
             throw new LedgerException(ApiError.terminalConflict(
                     "run_loop_detected",
@@ -1188,7 +1813,8 @@ public class LedgerService {
                        run_account_id, project_account_id, tenant_account_id,
                        pinned_route_id, cache_domain, max_steps, steps_admitted,
                        capture_response, loop_guard_mode, loop_guard_window, loop_guard_threshold,
-                       loop_suspected_at, loop_blocked_at, deadline_at, metadata::text AS metadata_text
+                       loop_suspected_at, loop_blocked_at, deadline_at, idle_ttl_seconds, idle_expires_at,
+                       metadata::text AS metadata_text
                 FROM runs
                 WHERE id = :runId
                 FOR UPDATE
@@ -1215,6 +1841,8 @@ public class LedgerService {
                         toInstant(rs.getTimestamp("loop_suspected_at")),
                         toInstant(rs.getTimestamp("loop_blocked_at")),
                         rs.getTimestamp("deadline_at").toInstant(),
+                        (Integer) rs.getObject("idle_ttl_seconds"),
+                        toInstant(rs.getTimestamp("idle_expires_at")),
                         rs.getString("metadata_text")))
                 .optional()
                 .orElseThrow(() -> new LedgerException(new ApiError(
@@ -1243,6 +1871,24 @@ public class LedgerService {
                         rs.getString("state"),
                         rs.getLong("reserved_micros")))
                 .single();
+    }
+
+    private Optional<AttemptLeaseRow> lockAttemptForUpdateSkipLocked(UUID attemptId) {
+        return jdbc.sql("""
+                SELECT id, route_id, state, reserved_micros, lease_expires_at, deadline_at
+                FROM attempts
+                WHERE id = :attemptId
+                FOR UPDATE SKIP LOCKED
+                """)
+                .param("attemptId", attemptId)
+                .query((rs, rowNum) -> new AttemptLeaseRow(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("route_id", UUID.class),
+                        rs.getString("state"),
+                        rs.getLong("reserved_micros"),
+                        toInstant(rs.getTimestamp("lease_expires_at")),
+                        rs.getTimestamp("deadline_at").toInstant()))
+                .optional();
     }
 
     private void insertLedgerEntry(
@@ -1343,6 +1989,14 @@ public class LedgerService {
         return CanonicalJson.parseObject(metadataJson);
     }
 
+    private static Instant computeRefreshedIdleExpiry(RunRow run, Instant now) {
+        Integer ttlSeconds = run.idleTtlSeconds();
+        if (ttlSeconds == null || ttlSeconds <= 0) {
+            return null;
+        }
+        return minInstant(now.plusSeconds(ttlSeconds), run.deadlineAt());
+    }
+
     private static Instant toInstant(Timestamp ts) {
         return ts == null ? null : ts.toInstant();
     }
@@ -1402,10 +2056,24 @@ public class LedgerService {
             Instant loopSuspectedAt,
             Instant loopBlockedAt,
             Instant deadlineAt,
+            Integer idleTtlSeconds,
+            Instant idleExpiresAt,
             String metadataJson) {
     }
 
     private record AttemptRow(UUID id, UUID routeId, String state, long reservedMicros) {
+    }
+
+    private record AttemptLeaseRow(
+            UUID id,
+            UUID routeId,
+            String state,
+            long reservedMicros,
+            Instant leaseExpiresAt,
+            Instant deadlineAt) {
+        AttemptRow toAttemptRow() {
+            return new AttemptRow(id, routeId, state, reservedMicros);
+        }
     }
 
     private record AccountBinding(String scopeType, UUID accountId) {

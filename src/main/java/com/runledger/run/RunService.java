@@ -165,7 +165,11 @@ public class RunService {
             UUID runAccountId = UUID.randomUUID();
             Instant now = Instant.now();
             Instant deadlineAt = now.plusSeconds(req.deadlineSeconds());
-            Instant idleExpiresAt = req.idleTtlSeconds() != null ? now.plusSeconds(req.idleTtlSeconds()) : null;
+            Instant idleExpiresAt = null;
+            if (req.idleTtlSeconds() != null) {
+                Instant candidateIdle = now.plusSeconds(req.idleTtlSeconds());
+                idleExpiresAt = candidateIdle.isBefore(deadlineAt) ? candidateIdle : deadlineAt;
+            }
 
             // Bind current open tracked tenant/project account epochs (NULL if untracked per ADR-0002).
             UUID tenantAccountId = findOpenTrackedAccount("tenant", caller.tenantId(), currency).orElse(null);
@@ -190,13 +194,13 @@ public class RunService {
                         run_account_id, project_account_id, tenant_account_id,
                         max_steps, capture_response,
                         loop_guard_mode, loop_guard_window, loop_guard_threshold,
-                        deadline_at, idle_expires_at, metadata
+                        deadline_at, idle_ttl_seconds, idle_expires_at, metadata
                     ) VALUES (
                         :id, :tenantId, :projectId, :apiKeyId, 'active', :policyId, :agentName, :modelAlias,
                         :runAccId, :projAccId, :tenAccId,
                         :maxSteps, :captureResponse,
                         :loopMode, :loopWindow, :loopThreshold,
-                        :deadlineAt, :idleExpiresAt, CAST(:metadata AS jsonb)
+                        :deadlineAt, :idleTtlSeconds, :idleExpiresAt, CAST(:metadata AS jsonb)
                     )
                     """)
                     .param("id", runId)
@@ -215,6 +219,7 @@ public class RunService {
                     .param("loopWindow", loopWindow)
                     .param("loopThreshold", loopThreshold)
                     .param("deadlineAt", Timestamp.from(deadlineAt))
+                    .param("idleTtlSeconds", req.idleTtlSeconds())
                     .param("idleExpiresAt", idleExpiresAt == null ? null : Timestamp.from(idleExpiresAt))
                     .param("metadata", metadataJson)
                     .update();
@@ -350,7 +355,7 @@ public class RunService {
                 throw new LedgerException(ApiError.terminalConflict(
                         "run_not_active", "Cannot complete run in state: " + state));
             }
-            int pending = jdbc.sql("""
+            int pendingAttempts = jdbc.sql("""
                     SELECT COUNT(*) FROM attempts
                     WHERE run_id = :runId
                       AND state IN ('reserved', 'dispatching', 'prelude', 'streaming', 'unknown_hold')
@@ -358,10 +363,19 @@ public class RunService {
                     .param("runId", runId)
                     .query(Integer.class)
                     .single();
-            if (pending > 0) {
+            int inProgressSteps = jdbc.sql("""
+                    SELECT COUNT(*) FROM steps
+                    WHERE run_id = :runId AND state = 'in_progress'
+                    """)
+                    .param("runId", runId)
+                    .query(Integer.class)
+                    .single();
+            if (pendingAttempts > 0 || inProgressSteps > 0) {
                 throw new LedgerException(ApiError.terminalConflict(
                         "run_has_pending_attempts",
-                        "Cannot complete run while " + pending + " active or unknown_hold attempts remain"));
+                        "Cannot complete run while " + pendingAttempts
+                                + " active/unknown_hold attempts or " + inProgressSteps
+                                + " in_progress steps remain"));
             }
             jdbc.sql("""
                     UPDATE runs SET state = 'completed', closed_at = now()

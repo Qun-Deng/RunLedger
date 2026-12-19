@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.junit.jupiter.Container;
@@ -16,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
 @Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class FlywaySchemaIntegrationTest {
 
     @Container
@@ -54,7 +56,15 @@ class FlywaySchemaIntegrationTest {
         Integer applied = jdbc.sql("select count(*) from flyway_schema_history where success")
                 .query(Integer.class)
                 .single();
-        assertThat(applied).isEqualTo(2);
+        assertThat(applied).isEqualTo(3);
+
+        Integer idleCol = jdbc.sql("""
+                        select count(*) from information_schema.columns
+                        where table_schema = 'public' and table_name = 'runs' and column_name = 'idle_ttl_seconds'
+                        """)
+                .query(Integer.class)
+                .single();
+        assertThat(idleCol).isEqualTo(1);
     }
 
     @Test

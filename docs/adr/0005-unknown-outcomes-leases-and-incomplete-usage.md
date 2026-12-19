@@ -17,13 +17,13 @@
    - 待决：`unknown_hold`（非活跃；必须有 `resolve_after`）。
    - `reserved` 崩溃/本地失败 → `failed_pre_commit` + 逐账户 release；`dispatching/prelude/streaming` 歧义失败/崩溃 → `unknown_hold`。
 3. **确定不生成/不计费**（连接拒绝/未写出、429、非瞬态 4xx）：逐账户 `release`，Attempt=`failed_pre_commit`；若 Step 之前无歧义尝试且属于瞬态 429/连接拒绝 → Step=`retryable_failed`，否则 `failed`。
-4. **提交前歧义失败**：转 `unknown_hold`（逐账户 `reserved−r, unknown_held+r`）；`resolve_after = COALESCE(deadline_at, now()+max_attempt_timeout)+grace`。策略允许且余额足够时可继续下一候选；否则 Step=`failed`。租约过期的活跃 Attempt 由 Sweeper 用 CAS 转入 `unknown_hold`（`reserved` 只释放）。
-5. **`resolve_unknown`**：锁 Run→Step→Attempt；`UPDATE attempts ... WHERE id=? AND state='unknown_hold'` 转 `unknown_charged`（0 行即 no-op）；逐账户 `unknown_held−r, spent+r`，写 `unknown_charge:<attempt_id>` 条目；若 Step 无活跃 Attempt 且仍 in_progress → `failed`。普通结算与 `resolve_unknown` 互斥；迟到 usage 不重开 Attempt，真实对账调整（P1）只能写 `adjust`。
+4. **提交前歧义失败与单事务 Failover**：转 `unknown_hold`（逐账户 `reserved−r, unknown_held+r`）；`resolve_after = COALESCE(deadline_at, now()+max_attempt_timeout)+grace`。策略允许且余额足够时在**同一事务 + Savepoint** 中原子完成旧 Attempt 结算与下一候选预留（新候选被拒时仅回滚 Savepoint 并终结 Step，不留孤儿 `in_progress` Step）。租约过期的活跃 Attempt 由 Sweeper 通过 `FOR UPDATE SKIP LOCKED` 在持锁事务内重验状态与 `lease_expires_at < cutoff` 做 CAS 回收（`reserved` 仅在仍为 `reserved` 且未续租时释放），并辅以孤儿 `in_progress` Step 对账。
+5. **`resolve_unknown`**：锁 Run→Step→Attempt（Sweeper 入口使用 `FOR UPDATE SKIP LOCKED` 且重验 `resolve_after <= now()`）；`UPDATE attempts ... WHERE id=? AND state='unknown_hold'` 转 `unknown_charged`（0 行即 no-op）；逐账户 `unknown_held−r, spent+r`，写 `unknown_charge:<attempt_id>` 条目；若 Step 无活跃 Attempt 且仍 in_progress → `failed`。普通结算与 `resolve_unknown` 互斥；迟到 usage 不重开 Attempt，真实对账调整（P1）只能写 `adjust`。
 6. **不完整 usage = 按预留上限保守暂估**：仅当拿到 profile 定义的**终态 usage 合同**才按实际值结算；否则（提交后中断/取消、缺终态 usage）`actual = reserved`、`estimated=true`、`settlement_reason='incomplete_usage'`，逐账户 `release`+`charge`（净不释放）。绝不使用 `message_start`、中途 `message_delta`、已转发文本或本地 tokenizer 估算来释放余额。
    - 终态合同：OpenAI Chat profile = 末尾 usage chunk 且按 `terminal_mode` 正常结束；Anthropic（P1）= 带 `stop_reason` 的 `message_delta` 且 output usage 完整、流未中断。
 7. **逐账户账本**：`ledger_entries` 每账户每次转换一条（reserve/release/charge/unknown_hold/unknown_charge/adjust），`UNIQUE(account_id, idempotency_key)`；append-only 触发器。逐账户重建余额；父/子账户是同一笔钱的不同范围，不可相加；额外校验同一 Attempt 在绑定账户上的金额一致。
 8. **overshoot**：`actual > reserved` 时允许结算，`overshoot_micros = actual - reserved`，`spent` 增加实际值；后续 admission 因余额不足失败。**不得用 CHECK 禁止超出限额**。
-9. **完成 Run**：必须无活跃 Attempt 且无未决 `unknown_hold`；cancel/expire 后仍可由 `resolve_unknown` 完成挂账。
+9. **完成 Run**：必须无活跃 Attempt、无未决 `unknown_hold` 且无 `in_progress` Step；cancel/expire 后仍可由 `resolve_unknown` 完成挂账。
 
 ## Consequences
 

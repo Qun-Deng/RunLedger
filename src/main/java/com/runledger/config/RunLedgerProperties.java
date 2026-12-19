@@ -13,6 +13,9 @@ public class RunLedgerProperties {
     private final Capture capture = new Capture();
     private final Lease lease = new Lease();
     private final Pools pools = new Pools();
+    private final Streaming streaming = new Streaming();
+    private final Sweeper sweeper = new Sweeper();
+    private final CircuitBreaker circuitBreaker = new CircuitBreaker();
 
     public Security getSecurity() {
         return security;
@@ -28,6 +31,18 @@ public class RunLedgerProperties {
 
     public Pools getPools() {
         return pools;
+    }
+
+    public Streaming getStreaming() {
+        return streaming;
+    }
+
+    public Sweeper getSweeper() {
+        return sweeper;
+    }
+
+    public CircuitBreaker getCircuitBreaker() {
+        return circuitBreaker;
     }
 
     public static class Security {
@@ -170,6 +185,79 @@ public class RunLedgerProperties {
 
         public void setCaptureConnectionTimeoutMs(long captureConnectionTimeoutMs) {
             this.captureConnectionTimeoutMs = captureConnectionTimeoutMs;
+        }
+    }
+
+    public static class Streaming {
+        /** Max concurrent detached (client-disconnected) continue streams per replica (ADR-0004). */
+        private int detachedStreamLimit = 32;
+
+        public int getDetachedStreamLimit() {
+            return detachedStreamLimit;
+        }
+
+        public void setDetachedStreamLimit(int detachedStreamLimit) {
+            this.detachedStreamLimit = detachedStreamLimit;
+        }
+    }
+
+    public static class Sweeper {
+        private boolean enabled = true;
+        private long intervalMs = 5000;
+        private long leaseGraceSeconds = 2;
+        private int batchSize = 50;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public long getIntervalMs() {
+            return intervalMs;
+        }
+
+        public void setIntervalMs(long intervalMs) {
+            this.intervalMs = intervalMs;
+        }
+
+        public long getLeaseGraceSeconds() {
+            return leaseGraceSeconds;
+        }
+
+        public void setLeaseGraceSeconds(long leaseGraceSeconds) {
+            this.leaseGraceSeconds = leaseGraceSeconds;
+        }
+
+        public int getBatchSize() {
+            return batchSize;
+        }
+
+        public void setBatchSize(int batchSize) {
+            this.batchSize = batchSize;
+        }
+    }
+
+    public static class CircuitBreaker {
+        private int failureThreshold = 3;
+        private long cooldownSeconds = 30;
+
+        public int getFailureThreshold() {
+            return failureThreshold;
+        }
+
+        public void setFailureThreshold(int failureThreshold) {
+            this.failureThreshold = failureThreshold;
+        }
+
+        public long getCooldownSeconds() {
+            return cooldownSeconds;
+        }
+
+        public void setCooldownSeconds(long cooldownSeconds) {
+            this.cooldownSeconds = cooldownSeconds;
         }
     }
 }
