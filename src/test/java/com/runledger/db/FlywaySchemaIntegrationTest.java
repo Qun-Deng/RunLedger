@@ -54,7 +54,19 @@ class FlywaySchemaIntegrationTest {
         Integer applied = jdbc.sql("select count(*) from flyway_schema_history where success")
                 .query(Integer.class)
                 .single();
-        assertThat(applied).isEqualTo(1);
+        assertThat(applied).isEqualTo(2);
+    }
+
+    @Test
+    void v2StepsCompletedConstraintTreatsRetryableFailedAsNonTerminal() {
+        String definition = jdbc.sql("""
+                        select pg_get_constraintdef(oid)
+                        from pg_constraint
+                        where conname = 'steps_state_completed_pair'
+                        """)
+                .query(String.class)
+                .single();
+        assertThat(definition).contains("in_progress").contains("retryable_failed");
     }
 
     @Test
