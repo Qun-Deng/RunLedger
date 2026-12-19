@@ -1,0 +1,10 @@
+* text=auto
+
+# Maven wrapper: Unix script must stay LF even on Windows checkouts.
+mvnw text eol=lf
+mvnw.cmd text eol=crlf
+
+# Windows batch/PowerShell helpers.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
