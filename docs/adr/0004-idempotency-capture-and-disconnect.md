@@ -14,7 +14,7 @@
 2. **幂等优先**：
    - 先快速读已有 Step（不检查预算/步数）；`request_hmac` 不同 → 409 reuse；`in_progress` → 409 `step_in_progress`；`succeeded` → capture 可用则回放，否则 409；`retryable_failed` → 原子认领重试；其他终态 → 409 terminal。
    - 新 Step 准入事务第一步唯一插入 Step 作为幂等声明；唯一冲突 → 回滚后回快速路径，不返回预算/步数错误。
-   - 重试认领事务：锁 Run（检查 active/deadline/loop_blocked）→ `UPDATE steps SET state='in_progress', completed_at=NULL WHERE id=? AND state='retryable_failed'` → 预留绑定账户 → 插入新 Attempt；预留失败整体回滚，Step 保持 `retryable_failed`。
+   - 重试认领事务：锁 Run（检查 active/deadline/loop_blocked）→ `UPDATE steps SET state='in_progress', completed_at=NULL WHERE id=? AND state='retryable_failed'` → 预留绑定账户 → 插入新 Attempt；预留失败整体回滚，Step 保持 `retryable_failed`。**V2（M1）**：`in_progress` 与 `retryable_failed` 均要求 `completed_at IS NULL`，仅 succeeded/failed/interrupted/aborted 等终态要求 `completed_at` 非空。
    - 同 key 只有一个活跃/可能生成派发；仅 `retryable_failed`（确认未生成/未计费且无 unknown hold）可重试。
 3. **capture 默认开启、可显式关闭**（`capture.response` / `runs.capture_response`，默认 true）：
    - 仅保存**客户端可见的完整成功响应**（非流式 JSON；流式 SSE 含 `[DONE]`），AES-256-GCM 加密，AAD 绑定 `run_id+step_id`，TTL 可配（默认 15 分钟）。

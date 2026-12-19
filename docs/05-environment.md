@@ -1,6 +1,6 @@
 # 本地开发环境（已配置）
 
-> 配置/验证日期：2026-12-19。目标：让 M1（Spring Boot 4.2 / Java 25 / PostgreSQL 16 / Testcontainers）可以直接开工。
+> 配置/验证日期：2026-12-19。环境已配置完成，M1 已实现并通过全量测试（详见 §3.1）；本文件记录工具链版本、启动/检查命令与排障注意事项。
 
 ## 1. 已验证的工具链
 
@@ -14,7 +14,7 @@
 | **Docker API 桥接** | 容器 `runledger-docker-proxy`（`alpine/socat`），仅绑定 `127.0.0.1:2375` | **Testcontainers 2.0.5 在 Windows 上硬编码寻找 `docker_engine` 管道，无法识别 Docker Desktop 29 的 `dockerDesktopLinuxEngine`**；此容器把 `/var/run/docker.sock` 桥接到本地 TCP。仅限 localhost 开发用，不要暴露到外网。`env.ps1` 在未设置 `DOCKER_HOST` 时使用该地址 |
 | **PostgreSQL 16** | Docker 容器 `runledger-pg16`（`postgres:16-alpine`，PostgreSQL 16.16） | `localhost:55432`；卷 `runledger_pgdata`；`--restart unless-stopped` |
 | 数据库 | `runledger` / 用户 `runledger` / 密码 `runledger` | **仅本地开发**，不要复用到任何共享环境 |
-| M0 Schema / Flyway | 应用已通过 Flyway 执行 `V1__init.sql` | 17 张应用表 + `flyway_schema_history`；M0 独立 SQL 见 `migrations/0001_init.sql` |
+| M0 Schema / Flyway | 应用已通过 Flyway 执行 `V1__init.sql` + `V2__steps_completed_at_terminal_only.sql` | 17 张应用表 + `flyway_schema_history`；M0 独立 SQL 见 `migrations/0001_init.sql`；V2 使 `retryable_failed` 成为非终态（`completed_at IS NULL`） |
 | Maven Central | 可达（wrapper 及依赖下载已验证） | 首次拉依赖可能较慢 |
 | 本机 psql | 未安装 | 通过 `docker exec -it runledger-pg16 psql -U runledger -d runledger` 使用容器内 psql |
 
@@ -105,15 +105,16 @@ jdbc:postgresql://localhost:55432/runledger
    - `loop_blocked_at` 非空但 `loop_suspected_at` 为空 → CHECK 拒绝；
    - capture 密文超过 4 MiB + 64 B → CHECK 拒绝；
    - `state='in_progress'` 但 `completed_at` 非空 → CHECK 拒绝。
-3. 本地 dev 库是干净迁移状态；M1 集成测试使用独立 Testcontainers `postgres:16-alpine` 实例，不污染 dev 数据。
+3. 本地 dev 库已通过真实应用启动由 Flyway 应用 V1+V2（`flyway_schema_history` 两条成功记录，18 张表含历史表），可用于直接运行 `RunLedgerApplication`；M1 集成测试仍使用独立 Testcontainers `postgres:16-alpine` 实例，不污染 dev 数据。
 
 ### 3.1 M1 已实现并验证（2026-12-19）
 
 M1 工程已落地（`Spring Boot 4.2.0` / Java 25 / Maven Wrapper 3.10.2），并完成以下实跑验证：
 
-- `mvnw.cmd -B -ntp clean test`：**38 tests，0 failures / 0 errors**（Flyway 2、ErrorResponses 3、C10b SDK 4、协议内核 9、SSE 单元 10、SSE jqwik 1、真实 Tomcat harness + C4 探针 9）。
-- Spring Boot/Tomcat 在随机端口真实启动；**Flyway** 将 `V1__init.sql` 应用到 Testcontainers PostgreSQL 16（17 张应用表 + Flyway 历史表）。
-- **C4 延迟提交探针**：裸 socket 证明首个语义事件前网关没有发出任何 HTTP 字节；上游 prelude 后 EOF → 502 JSON；prelude 事件数超过 64 上限 → 502 `prelude_limit_exceeded`；提交后 EOF → 200 SSE + 流内错误且无 `[DONE]`。
+- `mvnw.cmd -B -ntp clean test`：**47 tests，0 failures / 0 errors**（Flyway 3、ErrorResponses 3、C10b SDK 4、协议内核 11、SSE 单元 11、SSE jqwik 1、真实 Tomcat harness + C4 探针 14）。
+- `maven-enforcer-plugin` 校验 JDK ≥ 25 通过；Spring Boot/Tomcat 在随机端口真实启动；**Flyway** 将 V1 + V2 应用到 Testcontainers PostgreSQL 16（17 张应用表 + Flyway 历史表）。
+- **C4 延迟提交探针**：裸 socket 证明首个语义事件前网关没有发出任何 HTTP 字节；上游 prelude 后 EOF → 502 JSON；prelude 事件数超过 64 / 字节数超过 256 KiB → 502 `prelude_limit_exceeded`；空内容 `[DONE]` 在终态提交；refusal delta 立即提交；提交后 EOF → 200 SSE + 流内错误且无 `[DONE]`。
+- **请求/响应边界**：请求体 > 10 MiB → 413；非流式上游响应 > 16 MiB → 502；流式客户端未请求 `stream_options.include_usage` 时，网关向上游注入 `include_usage=true` 但对客户端隐藏合成的 usage-only chunk；客户端写断连与上游读失败已分开处理。
 - **C10 差分**：直连上游与经网关的 SSE 事件 data 序列逐条一致；文本、reasoning、tool_calls（含分片 arguments）、finish_reason、usage 重建一致。
 - **OpenAI Java SDK 5.10.0** 经真实 harness 完成 non-stream、stream、工具调用；C10b 验证 SDK 默认重试 409、遵循 `x-should-retry: false/true`、402 不重试（含“裸 409 会被重试”的负向对照）。
 - Harness 默认关闭（`runledger.m1.protocol-harness.enabled=false`）；当前测试通过属性开启，数据面完整鉴权/账本接入属于 M2/M3。

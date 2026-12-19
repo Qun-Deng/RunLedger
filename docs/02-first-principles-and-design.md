@@ -479,7 +479,7 @@ erDiagram
 |---|---|---|
 | `budget_accounts` | `id, scope_type(tenant/project/run), scope_id, currency, limit_micros NULL, reserved_micros, spent_micros, unknown_held_micros, version, created_at, closed_at` | `CHECK` 非负；`limit_micros IS NULL`（untracked）**不参与热路径同步预留/账本**；**同一 scope/currency 只有一个 open 账户**（partial unique `WHERE closed_at IS NULL`）；**tracked 模式（NULL vs 非 NULL）不可原地切换**：要启用/停用限额须关闭旧账户并新建 epoch，只有新 Run 绑定新账户（ADR-002）；准入用条件 UPDATE 检查上限，**不把上限写成 CHECK** |
 | `runs` | `id, tenant_id, project_id, api_key_id, state, policy_id, model_alias, pinned_route_id, cache_domain, **run_account_id, project_account_id NULL, tenant_account_id NULL**, max_steps, steps_admitted, capture_response, **loop_guard_mode, loop_guard_window, loop_guard_threshold, loop_suspected_at NULL, loop_blocked_at NULL**, deadline_at, idle_expires_at, last_active_at, created_at, closed_at | `steps_admitted` 在准入事务中原子 +1；状态迁移带 `WHERE state='active'`；`capture_response` 默认 true；**Run 创建时绑定账户 epoch（run 必有；project/tenant 仅在 tracked 时绑定）**，之后不随管理员改限额而切换；Loop Guard 参数在 Run 内快照且不可变 |
-| `steps` | `id, run_id, idempotency_key, request_hmac, state, created_at, updated_at, completed_at` | `UNIQUE(run_id, idempotency_key)`；同 key 不同 HMAC 冲突；展示顺序用 `created_at`/`id`，不另设并发下难分配的 `seq` |
+| `steps` | `id, run_id, idempotency_key, request_hmac, state, created_at, updated_at, completed_at` | `UNIQUE(run_id, idempotency_key)`；同 key 不同 HMAC 冲突；展示顺序用 `created_at`/`id`，不另设并发下难分配的 `seq`；**V2（M1）**：`in_progress`/`retryable_failed` 必须 `completed_at IS NULL`，终态（succeeded/failed/interrupted/aborted）必须非空 |
 | `attempts` | `id, step_id, attempt_no, route_id, cache_domain, price_book_id, state, reserved_micros, overshoot_micros, in_tokens_bound, max_output_tokens, requested_max_output_tokens, effective_max_output_tokens, usage JSONB, cost_micros, estimated BOOL, settlement_reason, error_class, upstream_status, deadline_at, resolve_after, lease_owner, lease_expires_at, first_semantic_at, started_at, finished_at` | `UNIQUE(step_id, attempt_no)`；活跃态唯一索引 `UNIQUE(step_id) WHERE state IN ('reserved','dispatching','prelude','streaming')`；`lease_*` 用于防误回收，`resolve_after` 用于 unknown hold 入账；`requested/effective_max_output_tokens` 记录 clamp 前后值 |
 | `ledger_entries` | `id BIGSERIAL, account_id, run_id, step_id, attempt_id, entry_type(reserve/release/charge/unknown_hold/unknown_charge/adjust), amount_micros, idempotency_key, metadata JSONB, created_at` | append-only；`UNIQUE(account_id, idempotency_key)`；每个账户每次状态转换一条（如 `reserve:<attempt_id>`、`release:<attempt_id>`、`charge:<attempt_id>`、`unknown_charge:<attempt_id>`） |
 | `step_responses` | `step_id PK, content_type, ciphertext BYTEA, plaintext_len, expires_at, created_at` | 仅 capture 开启且成功时写入；密文；TTL 清理；**独立连接池/短事务写入，默认 ≤1 MiB、硬上限 4 MiB**；回放不产生 Attempt/ledger；不参与预算事务 |
@@ -799,7 +799,7 @@ FAILED_PRE_COMMIT        FAILED_PRE_COMMIT   UNKNOWN_HOLD
 
 | 上游协议 | 语义前（可缓冲、可回退） | 提交事件（一旦转发不可回退） |
 |---|---|---|
-| OpenAI Chat profile（v1） | role-only chunk、空 choices、usage-only chunk（应在末尾） | 首个非空 `delta.content`、`delta.reasoning_content`、`delta.tool_calls`，或 legacy `function_call`；若流以空内容成功结束，则在终态提交 |
+| OpenAI Chat profile（v1） | role-only chunk、空 choices、usage-only chunk（应在末尾） | 首个非空 `delta.content`、`delta.reasoning_content`、`delta.refusal`、`delta.tool_calls`；若流以空内容成功结束，则在终态提交 |
 | Anthropic Messages（P1） | `message_start`（含种子 usage）、`ping`、没有可见内容的空文本/thinking `content_block_start` | 首个**非空**文本/thinking delta，或 tool_use 的 `content_block_start`/`input_json_delta`（工具 id/name 已暴露） |
 
 > 原则是“提交点 = 首个会改变客户端可见语义的输出”。仅暴露角色或空内容块结构的元数据仍留在 prelude；一旦转发了文本/推理内容或工具调用身份/参数，就不能再换模型。每个 profile 的提交规则必须用差分测试锁定，不能靠印象。
@@ -816,7 +816,7 @@ FAILED_PRE_COMMIT        FAILED_PRE_COMMIT   UNKNOWN_HOLD
 #### 6.4.3 提交后失败与终态
 
 - **成功终态（对客户端）**：网关自己只在结算成功后发送成功终态；OpenAI 兼容流以 `[DONE]` 结束（之后不再发数据），非流式返回 200 完整 JSON。
-- **上游成功判定按 profile 的 `terminal_mode`**：`require_done` 要求上游收到 `[DONE]`；`finish_reason_sufficient` 允许“收到有效 finish_reason + 终态 usage chunk + 上游正常 EOF”。不能仅因为某个兼容服务不发 `[DONE]` 就一律判中断；也不能在 `require_done` 下对缺少 `[DONE]` 的 EOF 判成功。每个 route 的选择写入 profile 并有测试。
+- **上游成功判定按 profile 的 `terminal_mode`**：`require_done` 要求上游收到 `[DONE]`；`finish_reason_sufficient` 允许“收到有效 finish_reason + 终态 usage chunk 且 usage 完整（input/output/total 齐全）+ 上游正常 EOF”。不能仅因为某个兼容服务不发 `[DONE]` 就一律判中断；也不能在 `require_done` 下对缺少 `[DONE]` 的 EOF 判成功。每个 route 的选择写入 profile 并有测试。
 - **提交后上游中断**：网关写一个 OpenAI 风格的错误 chunk（HTTP 状态已经是 200，客户端只能从流内识别），然后**关闭连接且不发送 `[DONE]`**：
 
 ```text

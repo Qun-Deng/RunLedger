@@ -94,14 +94,15 @@
 
 **M1 已实现并验证（2026-12-19；分支 `feature/m1-protocol-kernel`，tag `m1-protocol-kernel`）**：
 
-- Maven/Spring Boot **4.2.0** / Java 25 工程；**Flyway** 将 M0 DDL 作为 `V1__init.sql` 应用（Testcontainers PostgreSQL 16 上 17 张应用表）。
-- 协议内核：`CanonicalChatRequest`、`CanonicalChatChunk`、`CanonicalUsage`、`TerminalMode`、`OpenAiChatChunkParser`、`ChatStreamAssembler` 与 canonical JSON/hash 工具（`com.runledger.protocol`）。
-- SSE 增量字节解析器（`com.runledger.protocol.sse.SseParser`）：任意字节/UTF-8/CRLF 切分、multi-line data、注释、BOM、大小上限；C9 单元 + jqwik 属性测试通过。
-- 错误契约：`ApiError` / `ErrorResponses` 输出稳定 JSON 与 `x-should-retry` / `Retry-After`；C10b 用 **OpenAI Java SDK 5.10.0** 证明终态 409 只发 1 次、裸 409 默认重试（负向对照）、`x-should-retry:true` 会重试、402 不重试。
-- 测试用 OpenAI Chat **protocol harness**（`ProtocolHarnessController`，仅 `runledger.m1.protocol-harness.enabled=true` 时开启，无鉴权、非生产端点）与独立的 `ScriptedUpstream`（JDK HttpServer，按 model 切场景）。
-- **C4 前置验证通过**：真实 Spring Boot/Tomcat + 裸 socket 证明首个语义事件前没有任何 HTTP 响应字节；prelude 后 EOF 返回 502 JSON；提交后 EOF 返回 200 SSE + 流内错误且无 `[DONE]`。ADR-0011 的“Spring MVC + 原生 `HttpServletResponse`”路线无需降级到 Jetty。
-- **C10 差分 / SDK**：直连上游与经网关的 SSE data 序列逐条一致；文本、reasoning、tool_calls（分片 arguments）、finish_reason、usage 重建一致；OpenAI Java SDK 经真实 harness 跑通 non-stream、stream、tool calls。
-- 全量测试：**`./mvnw.cmd clean test` → 38 tests，0 failures / 0 errors**（含 2 个 Testcontainers 集成测试类；需先 `.\scripts\start-deps.ps1` 并 `. .\scripts\env.ps1`）。
+- Maven/Spring Boot **4.2.0** / Java 25 工程；`maven-enforcer-plugin` 强制 JDK ≥ 25；**Flyway** 应用 `V1__init.sql` + `V2__steps_completed_at_terminal_only.sql`（Testcontainers PostgreSQL 16 上 17 张应用表；`retryable_failed` 视为非终态）。
+- 协议内核：`CanonicalChatRequest`、`CanonicalChatChunk`、`CanonicalUsage`、`TerminalMode`、`OpenAiChatChunkParser`、`ChatStreamAssembler` 与 canonical JSON/hash 工具（`com.runledger.protocol`）；严格校验 stream/stream_options/max_tokens/messages/tools 类型，usage 上界与未声明 usage profile 字段 fail-closed（`unsupported_usage_profile`）。
+- 提交点与工具调用：`content`/`reasoning_content`/`refusal`/`tool_calls` 任一非空即语义提交；`FINISH_REASON_SUFFICIENT` 要求 `CanonicalUsage.isComplete()`；usage-only chunk 隐藏/保留与 `include_usage` 注入已实现。
+- SSE 增量字节解析器（`com.runledger.protocol.sse.SseParser`）：任意字节/UTF-8/CRLF 切分、multi-line data、注释、BOM、事件大小上限（含 event/id 字节）；非法 UTF-8 不抛异常（替换字符）；C9 单元 + jqwik 属性测试通过。
+- 错误契约：`ApiError` / `ErrorResponses` 输出稳定 JSON 与 `x-should-retry` / `Retry-After`；C10b 用 **OpenAI Java SDK 5.10.0** 证明终态 409 只发 1 次、裸 409 默认重试（负向对照）、`x-should-retry:true` 会重试、402 不重试、网关 502 不重试。
+- 测试用 OpenAI Chat **protocol harness**（`ProtocolHarnessController`，仅 `runledger.m1.protocol-harness.enabled=true` 时开启，无鉴权、非生产端点）与独立的 `ScriptedUpstream`（JDK HttpServer，按 model 切场景）；harness 限制请求体 10 MiB/非流式上游响应 16 MiB，区分客户端写断连与上游读失败。
+- **C4 前置验证通过**：真实 Spring Boot/Tomcat + 裸 socket 证明首个语义事件前没有任何 HTTP 响应字节；prelude 事件数/字节数超限 → 502；prelude 后 EOF 返回 502 JSON；空内容 + `[DONE]` 在终态提交；refusal 立即提交；提交后 EOF 返回 200 SSE + 流内错误且无 `[DONE]`。ADR-0011 的“Spring MVC + 原生 `HttpServletResponse`”路线无需降级到 Jetty。
+- **C10 差分 / SDK**：直连上游与经网关的 SSE data 序列逐条一致；文本、reasoning、refusal、tool_calls（分片 arguments）、finish_reason、usage 重建一致；OpenAI Java SDK 经真实 harness 跑通 non-stream、stream、tool calls。
+- 全量测试：**`./mvnw.cmd clean test` → 47 tests，0 failures / 0 errors / 0 skipped**（含 2 个 Testcontainers 集成测试类；需先 `.\scripts\start-deps.ps1` 并 `. .\scripts\env.ps1`）。
 - 说明：C4 的“提交前透明 failover / 提交后无终态 EOF”完整场景仍需 M2/M3 的账本、路由与租约；M1 验证的是协议层提交点行为。Harness 不是最终生产入口，M2/M3 会替换为带 Run/账本/鉴权的控制器。
 
 ### 下一步（M2）
