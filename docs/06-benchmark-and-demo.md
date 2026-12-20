@@ -24,6 +24,31 @@
 docker compose up --build
 ```
 
+### Docker Compose 本地栈：Seeder Key 引导
+
+`DevBootstrapSeeder` 出于安全考虑**不会把明文 API Key 写入日志**（只记录 key prefix）。默认的本地 Operator Token 是 `dev-operator-token-change-me`（可通过 `RUNLEDGER_ADMIN_OPERATOR_TOKEN` 覆盖，非本地环境必须更换）。启动后可从日志拿到 Seeder 创建的 `tenant` 与 `project` ID，再用 Operator Token 引导租户管理员 Key，随后创建编排器 Key：
+
+```powershell
+docker compose up --build -d
+$line = (docker logs runledger-gateway 2>&1 | Select-String 'Dev bootstrap seeded').Line
+$tenantId  = [regex]::Match($line, 'tenant=([0-9a-f-]{36})').Groups[1].Value
+$projectId = [regex]::Match($line, 'project=([0-9a-f-]{36})').Groups[1].Value
+
+$admin = Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:8080/v1/admin/tenants/$tenantId/admin-keys" `
+  -Headers @{ Authorization = 'Bearer dev-operator-token-change-me' } `
+  -ContentType 'application/json' -Body '{"name":"compose-admin"}'
+
+$orch = Invoke-RestMethod -Method Post `
+  -Uri 'http://localhost:8080/v1/admin/api-keys' `
+  -Headers @{ Authorization = "Bearer $($admin.token)" } `
+  -ContentType 'application/json' `
+  -Body (@{ name = 'compose-orch'; project_id = $projectId;
+             scopes = @('runs:create','runs:read','runs:cancel','chat:invoke') } | ConvertTo-Json)
+```
+
+也可以设置 `RUNLEDGER_DEV_SEED_OUTPUT_FILE` 将 Seeder 生成的 Key 写入显式指定的本地文件（仅限开发环境）。本地栈的启动验收：`runledger-gateway` 为 `healthy`，`/actuator/health` 返回 UP，Prometheus 的 `runledger` target 为 `up`。
+
 ---
 
 ## 2. 端到端失控循环 Agent 演示（`RunawayAgentDemo`）
