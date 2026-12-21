@@ -33,8 +33,9 @@ Real DeepSeek API (https://api.deepseek.com/v1, model: deepseek-chat)
 - `runledger_bridge.py` — Core bridge server (`POST /v1/chat/completions`, `GET /v1/models`, `POST /bridge/runs`, `POST /bridge/runs/complete`, `GET /bridge/trace`).
 - `deepseek_adapter.py` — DeepSeek -> strict `openai_chat_v1` usage normalizer & controlled fault injector.
 - `nanobot.config.template.json` — Unmodified `nanobot` config pointing `providers.custom` to `runledger-bridge`.
-- `run_validation.py` — End-to-end validation harness (research task, same-key replay, Loop Guard `warn`/`block`, `429`/`409`/mid-stream disconnect recovery, `402` budget cliff, full tenant reconciliation).
-- `test_bridge.py` — Offline unit & protocol-contract tests (no external API key required).
+- `run_validation.py` — Deep case-study validation harness (research task, same-key replay, Loop Guard `warn`/`block`, `429`/`409`/mid-stream disconnect recovery, `402` budget cliff, full tenant reconciliation) backing `docs/07-agent-on-runledger.md`.
+- `run_evaluation.py` — Multi-task quantitative evaluation & fault-drill suite (5 real `nanobot` runs with the long-report A/B counted separately, plus 8 fault/governance drills) backing `docs/08-agent-evaluation.md`.
+- `test_bridge.py` — Offline unit & protocol-contract tests (7 tests; runs in GitHub Actions `python-bridge` job with only `aiohttp`, no external API key required).
 
 ## Quickstart
 
@@ -47,12 +48,14 @@ Real DeepSeek API (https://api.deepseek.com/v1, model: deepseek-chat)
    .\mvnw.cmd -B -ntp package -DskipTests
    ```
 
-2. **Create the isolated Python environment and install nanobot + bridge dependencies** (first time only):
+2. **Create a clean isolated Python environment with `uv` (recommended) and install `requirements.txt`** (first time only):
 
    ```powershell
-   python -m venv examples\runledger-bridge\.venv
-   examples\runledger-bridge\.venv\Scripts\python.exe -m pip install -r examples\runledger-bridge\requirements.txt
+   uv venv examples\runledger-bridge\.venv
+   uv pip install --python examples\runledger-bridge\.venv\Scripts\python.exe -r examples\runledger-bridge\requirements.txt
    ```
+
+   *(If you only want to run the 7 offline bridge/adapter tests without installing `nanobot-ai`, installing `aiohttp>=3.14.3,<4.0.0` is sufficient — this is what `.github/workflows/ci.yml`'s `python-bridge` job runs.)*
 
 3. **Run offline bridge & adapter unit tests**:
 
@@ -60,11 +63,12 @@ Real DeepSeek API (https://api.deepseek.com/v1, model: deepseek-chat)
    examples\runledger-bridge\.venv\Scripts\python.exe -m unittest discover -s examples\runledger-bridge -p "test_*.py" -v
    ```
 
-4. **Run the full real `nanobot` + DeepSeek validation suite**:
+4. **Run the real `nanobot` + DeepSeek validation or multi-task evaluation suite**:
 
    ```powershell
    # Requires DEEPSEEK_API_KEY in the environment
    & examples\runledger-bridge\.venv\Scripts\python.exe examples\runledger-bridge\run_validation.py
+   & examples\runledger-bridge\.venv\Scripts\python.exe examples\runledger-bridge\run_evaluation.py
    ```
 
 5. **Standalone manual usage** (connect any `nanobot` session to a live RunLedger):
@@ -78,4 +82,4 @@ Real DeepSeek API (https://api.deepseek.com/v1, model: deepseek-chat)
 
    Point `nanobot`'s `~/.nanobot/config.json` (or `--config`) to `http://127.0.0.1:8787/v1` using `nanobot.config.template.json`.
 
-See [docs/07-agent-on-runledger.md](../../docs/07-agent-on-runledger.md) for the complete real-run report, trajectories, cost/ledger reconciliation, and interoperability findings.
+See [docs/07-agent-on-runledger.md](../../docs/07-agent-on-runledger.md) for the deep case study and [docs/08-agent-evaluation.md](../../docs/08-agent-evaluation.md) for the multi-task evaluation summary.

@@ -80,9 +80,9 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 . .\scripts\env.ps1
 .\mvnw.cmd -B -ntp package -DskipTests
 
-# 2) 创建隔离 Python 环境并安装 nanobot-ai==0.5.1 / aiohttp（仅首次）
-python -m venv examples\runledger-bridge\.venv
-examples\runledger-bridge\.venv\Scripts\python.exe -m pip install -r examples\runledger-bridge\requirements.txt
+# 2) 用 uv 创建干净隔离 Python 环境并安装 nanobot-ai==0.5.1 / aiohttp（仅首次）
+uv venv examples\runledger-bridge\.venv
+uv pip install --python examples\runledger-bridge\.venv\Scripts\python.exe -r examples\runledger-bridge\requirements.txt
 
 # 3) 运行 runledger-bridge 与 deepseek_adapter 离线协议单测（7 tests，无需外部 Key）
 examples\runledger-bridge\.venv\Scripts\python.exe -m unittest discover -s examples\runledger-bridge -p "test_*.py" -v

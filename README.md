@@ -37,6 +37,8 @@
 | [docs/05-environment.md](docs/05-environment.md) | **本地开发环境（已配置并验证）**：JDK 25、Maven Wrapper、Docker Desktop、PostgreSQL 16 容器、M0 schema 实跑与负向冒烟、常用命令 | 开工前/环境排障 |
 | [docs/06-benchmark-and-demo.md](docs/06-benchmark-and-demo.md) | **M4 演示与基准报告（已实跑）**：5 幕失控 Agent 演示输出、直连 vs RunLedger vs 三层热点锁实测表、ZGC/RSS 报告与瓶颈归因 | 面试展示/复现基准 |
 | [docs/07-agent-on-runledger.md](docs/07-agent-on-runledger.md) | **M4 后真实应用验证（已实跑）**：未改核心代码的 `nanobot v0.5.1` 经 [runledger-bridge](examples/runledger-bridge/) 接入 RunLedger + DeepSeek，涵盖 13 步真实研究任务（91.1% 缓存命中）、Loop Guard `warn`/`block`、429/409/断流恢复、同 key 重放与 11 账户零误差对账 | 真实 Agent 接入与复现验证 |
+| [docs/08-agent-evaluation.md](docs/08-agent-evaluation.md) | **多任务真实评测与故障注入汇总（已实跑）**：基于干净 `uv` 环境实跑 5 个真实 `nanobot` 任务（简单调研 / 多文件对照 / 长报告 `2048` vs `4096` A/B / 工具失败自愈）+ 8 项故障与治理演练，汇总成功率、88.63% 缓存命中、零重复扣费与 15 账户零误差对账 | 查看量化评测表与工程观测 |
+| [docs/09-interview-and-demo-playbook.md](docs/09-interview-and-demo-playbook.md) | **简历项目描述、面试诚实边界与 5 分钟现场演示脚本**：可直接使用的简历 Bullet、4 条核心诚实边界（adapter 规范化 / 跨 tokenizer 漂移 / 内容哈希 key / `7.94×` 配置对比）及 5 幕现场演示路径 | 准备简历与技术面试展示 |
 | [docs/adr/README.md](docs/adr/README.md) | **M0 ADR 索引（0001–0011）**：账本/锁序、账户 epoch、提交点、幂等/capture、unknown/租约、Run pin、SDK 重试、Loop Guard、trust model、输出上限/clamp、**Java 25/Spring Boot 4.2 运行时** | 开工前核对实现契约 |
 | [migrations/0001_init.sql](migrations/0001_init.sql) | **M0 Core v1 初始 Postgres DDL**：17 张表、索引、CHECK、append-only/immutability 触发器；M1 时纳入 Flyway `V1__init.sql` | M1 前先在有 PostgreSQL 的环境执行验证 |
 | [docs/sources.md](docs/sources.md) | 一手/二手来源清单、版本锚点、补充核查、证据限制 | 核对事实与引用 |
