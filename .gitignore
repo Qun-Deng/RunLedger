@@ -17,3 +17,12 @@ Thumbs.db
 
 # jqwik test database
 .jqwik-database
+
+# Python examples / local nanobot runtime artifacts
+.venv/
+__pycache__/
+*.pyc
+examples/runledger-bridge/artifacts/
+examples/runledger-bridge/.nanobot-home/
+examples/runledger-bridge/.runledger-secrets.env
+

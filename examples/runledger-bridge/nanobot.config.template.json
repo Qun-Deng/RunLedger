@@ -1,0 +1,36 @@
+{
+  "providers": {
+    "custom": {
+      "apiKey": "runledger-bridge-local",
+      "apiBase": "http://127.0.0.1:8787/v1",
+      "api": {
+        "supportedApis": [
+          "chat_completions"
+        ],
+        "preferredApi": "chat_completions"
+      },
+      "useProxy": false
+    }
+  },
+  "agents": {
+    "defaults": {
+      "provider": "custom",
+      "model": "nanobot-research",
+      "maxTokens": 2048,
+      "temperature": 0.1,
+      "maxToolIterations": 20,
+      "langfuseEnabled": false,
+      "dream": {
+        "enabled": false
+      }
+    }
+  },
+  "tools": {
+    "restrictToWorkspace": true
+  },
+  "channels": {
+    "sendProgress": true,
+    "sendToolHints": true,
+    "showReasoning": false
+  }
+}
