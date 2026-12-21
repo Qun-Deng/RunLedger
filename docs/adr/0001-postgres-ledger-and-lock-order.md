@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-19
-- Related: `docs/02-first-principles-and-design.md` §5–§7, `migrations/0001_init.sql`
+- Related: [请求生命周期](../architecture.md)
 
 ## Context
 
@@ -43,7 +43,7 @@
 
 ## Consequences
 
-- 单 Run 的 admission/settlement 在 Run 行上串行（语义要求）；带限额的大租户账户行会成为跨 Run 热点，基准必须单测（§7.3）。
+- 单 Run 的 admission/settlement 在 Run 行上串行（语义要求）；带限额的大租户账户行会成为跨 Run 热点，见[并发基准](../06-benchmark-and-demo.md)。
 - 无上限层级跳过同步账本；按租户汇总需从 Run 级账本或按 `attempt_id` 去重，不能把三层余额相加。
 - ledger 只允许 `adjust` 条目修正（P1 对账）；触发器禁止 UPDATE/DELETE。
 

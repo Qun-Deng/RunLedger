@@ -1,34 +1,19 @@
-# RunLedger Architecture Decision Records (M0)
+# 架构决策
 
-> Status: **Accepted for M0** · Date: 2026-12-19 · Scope: Core v1 (OpenAI Chat profile; Anthropic/MCP are v1.1+).  
-> These ADRs are the implementation contract for `migrations/0001_init.sql` and the M1–M4 tests. When an ADR and a narrative doc disagree, fix both before coding; do not silently deviate.
+从[请求生命周期](../architecture.md)了解整体流程。以下记录说明具体约束、实现取舍与验证方式。
 
-| ADR | Decision | Primary tests |
-|---|---|---|
-| [0001](0001-postgres-ledger-and-lock-order.md) | Postgres is the single accounting source of truth; per-account append-only ledger; fixed lock rules | C1/C2/C8 |
-| [0002](0002-budget-account-epochs-and-run-bindings.md) | Budget account epochs; Run binds account IDs at creation; tracked mode immutable | C1/C1b/C12 |
-| [0003](0003-streaming-commit-and-terminal-contract.md) | Semantic commit point; post-commit no failover; upstream `terminal_mode`; explicit no-terminal EOF caveat | C4/C5/C10 |
-| [0004](0004-idempotency-capture-and-disconnect.md) | Required idempotency key; capture default on but bounded/separate pool; disconnect continue with orphan limit | C3/C6/C6b |
-| [0005](0005-unknown-outcomes-leases-and-incomplete-usage.md) | Lease-based attempt ownership; `unknown_hold` → `resolve_unknown`; incomplete usage = reserved provisional charge | C2/C5/C8 |
-| [0006](0006-run-pin-and-cache-affinity.md) | Pin at admission via Run row lock + COALESCE; explicit fallback; cache domain and tool-order semantics | C11 |
-| [0007](0007-sdk-retry-contract-and-errors.md) | OpenAI SDK 409 retry behavior; `x-should-retry` contract; error taxonomy | C10b |
-| [0008](0008-runaway-loop-guard.md) | Exact-repeat tool_call fingerprints; detect in settlement txn; cross-step block flag; warn default / block opt-in | C11b |
-| [0009](0009-trust-model-and-run-scoped-keys.md) | Orchestrator vs run-scoped keys; Run cap is delegated, Project/Tenant is anti-bypass | C12 |
-| [0010](0010-output-limits-and-reservation-inflation.md) | Conservative reservation ADR; default output limits 2048/8192; opt-in clamp; no silent relaxation | C1/C1b |
-| [0011](0011-java-runtime-and-web-stack.md) | **Java 25 LTS + Spring Boot 4.2.x + virtual threads + raw servlet Late Commit + JdbcClient/Flyway + OkHttp**（替代原 Go 方案） | C4/C6/C7/C10b + 基准 |
+| 主题 | 决策记录 | 要解决的问题 |
+| --- | --- | --- |
+| 账本 | [0001 锁顺序与只追加账本](0001-postgres-ledger-and-lock-order.md) | 如何在同一事务中预留多层额度？ |
+| 账户 | [0002 账户周期与 Run 绑定](0002-budget-account-epochs-and-run-bindings.md) | 预算周期切换时，旧 Run 向哪个账户结算？ |
+| 流式响应 | [0003 语义提交与终态](0003-streaming-commit-and-terminal-contract.md) | 哪个时刻之后不能再切换线路？ |
+| 幂等 | [0004 结果保存与断线](0004-idempotency-capture-and-disconnect.md) | 同键重试如何避免二次生成？ |
+| 异常恢复 | [0005 未知结果与租约](0005-unknown-outcomes-leases-and-incomplete-usage.md) | 进程崩溃或用量缺失时如何记账？ |
+| 路由 | [0006 固定路由与缓存亲和](0006-run-pin-and-cache-affinity.md) | 并行首步如何共享路由？ |
+| 客户端 | [0007 SDK 重试契约](0007-sdk-retry-contract-and-errors.md) | 如何区分在途与终态冲突？ |
+| 工具调用 | [0008 Loop Guard](0008-runaway-loop-guard.md) | 哪些重复可以检测，何时阻断？ |
+| 授权 | [0009 Run 专用密钥](0009-trust-model-and-run-scoped-keys.md) | 为什么不让 Agent 自行创建 Run？ |
+| 计价 | [0010 输出上限与预留](0010-output-limits-and-reservation-inflation.md) | 如何控制长上下文带来的预留放大？ |
+| 运行时 | [0011 Java 与 Web 栈](0011-java-runtime-and-web-stack.md) | 为什么使用虚拟线程、Servlet 和 JDBC？ |
 
-## Conventions
-
-- **Runtime (ADR-0011)**: Java 25 LTS + Spring Boot 4.2.x (Spring MVC + virtual threads), raw `HttpServletResponse` streaming, OkHttp upstream, pgjdbc + HikariCP + JdbcClient + Flyway; no WebFlux/R2DBC/JPA.
-- **Money** is integer micros; **token prices** are micros per 1M tokens. `cost_micros = ceil(tokens * price_per_mtok / 1_000_000)` per line.
-- **Account order** for lock acquisition is always `tenant → project → run` (only accounts actually bound/enabled).
-- **Run row lock first** for admission, retry claim, settlement, resolve, cancel, complete; see ADR-0001 for the one new-row exception.
-- **States** are TEXT + CHECK; the database schema is in [`migrations/0001_init.sql`](../../migrations/0001_init.sql).
-- **Not in Core v1**: MCP federation, Anthropic adapter, Redis/ClickHouse, shadow/replay, admin UI.
-
-## Still open product-level choices (not blockers for M0)
-
-1. Capture default ON vs OFF (this draft keeps ON with TTL/size/memory bounds and opt-out; see ADR-0004).
-2. Calibration of `detached_stream_limit`, capture memory budget, `default_max_output_tokens` (test-driven tuning).
-3. Loop Guard `block` false-positive evaluation on real agent traces (default remains `warn`).
-4. Whether `runs.loop_blocked_at` should also block `complete` (draft: **no** — it only blocks new attempts; complete/cancel still allowed).
+数据库当前结构以 [Flyway 迁移](../../src/main/resources/db/migration/)为准。相关回归测试见 [Java 测试目录](../../src/test/java/com/runledger/)。

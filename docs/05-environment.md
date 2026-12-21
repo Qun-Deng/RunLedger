@@ -1,153 +1,90 @@
-# 本地开发环境（已配置）
+# 本地运行与 API 示例
 
-> 配置/验证日期：2026-12-19。环境已配置完成，M1 已实现并通过全量测试（详见 §3.1）；本文件记录工具链版本、启动/检查命令与排障注意事项。
+本地演示和 Compose 服务是两条独立路径。前者自动运行五项检查并退出；后者持续提供 HTTP 接口。两者默认都占用 PostgreSQL 主机端口 `55432`，不要直接同时启动。
 
-## 1. 已验证的工具链
+## 运行演示与测试
 
-| 组件 | 实际位置/版本 | 说明 |
-|---|---|---|
-| **JDK 25 LTS** | `C:\Users\29146\.jdks\temurin-25.0.5.1`（Temurin `25.0.5.1+2-LTS`） | 便携安装；不改系统默认 JDK。环境脚本优先选它 |
-| 其他已装 JDK | JDK 21（Microsoft，`JAVA_HOME` 原值）、JDK 27（`C:\Program Files\Java\jdk-27.0.1.1`） | 仅作为 fallback；ADR-0011 目标仍是 JDK 25 |
-| **Maven Wrapper** | 项目根 `mvnw.cmd` / `mvnw`；Maven **3.10.2** | 由 `.mvn/wrapper/maven-wrapper.properties` 固定；`.mvn/maven.config` 把本地仓库固定到项目内 `.m2/repository` |
-| Maven Wrapper 分发缓存 | `.m2/wrapper/dists/apache-maven-3.10.2/...` | 已移入项目目录，wrapper 无需重新下载 Maven |
-| **Docker Desktop** | 29.5.2（daemon 已启动） | `scripts/start-deps.ps1` 会在 daemon 未运行时尝试自动启动 Docker Desktop |
-| **Docker API 桥接** | 容器 `runledger-docker-proxy`（`alpine/socat`），仅绑定 `127.0.0.1:2375` | **Testcontainers 2.0.5 在 Windows 上硬编码寻找 `docker_engine` 管道，无法识别 Docker Desktop 29 的 `dockerDesktopLinuxEngine`**；此容器把 `/var/run/docker.sock` 桥接到本地 TCP。仅限 localhost 开发用，不要暴露到外网。`env.ps1` 在未设置 `DOCKER_HOST` 时使用该地址 |
-| **PostgreSQL 16** | Docker 容器 `runledger-pg16`（`postgres:16-alpine`，PostgreSQL 16.16） | `localhost:55432`；卷 `runledger_pgdata`；`--restart unless-stopped` |
-| 数据库 | `runledger` / 用户 `runledger` / 密码 `runledger` | **仅本地开发**，不要复用到任何共享环境 |
-| M0 Schema / Flyway | 应用已通过 Flyway 执行 `V1__init.sql` + `V2__steps_completed_at_terminal_only.sql` | 17 张应用表 + `flyway_schema_history`；M0 独立 SQL 见 `migrations/0001_init.sql`；V2 使 `retryable_failed` 成为非终态（`completed_at IS NULL`） |
-| Maven Central | 可达（wrapper 及依赖下载已验证） | 首次拉依赖可能较慢 |
-| 本机 psql | 未安装 | 通过 `docker exec -it runledger-pg16 psql -U runledger -d runledger` 使用容器内 psql |
-
-> 说明：JDK 25 ZIP 从 Adoptium 官方 GitHub 下载（Temurin 25.0.5.1，141 MB）。没有改动系统 `JAVA_HOME`；环境变量只在运行 `. .\scripts\env.ps1` 的那个 shell 会话中生效。
-
-## 2. 一键命令
-
-在项目根目录打开 PowerShell（Windows PowerShell 5.1 或 PowerShell 7 均可）。
-
-### 2.1 启动数据库 / 首次建 schema
+在 Windows 上安装 JDK 25、PowerShell 和 Docker Desktop，切到 Linux 容器。在仓库根目录按需执行：
 
 ```powershell
-# 若执行策略阻止 .ps1，先用 Bypass 启动一个会话，或仅对当前进程放行：
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\run-demo.ps1
+.\scripts\run-bench.ps1
+```
 
-# 启动 Docker Desktop（如未运行）、启动/创建 runledger-pg16 容器与 runledger-docker-proxy 桥接；
-# 若空库，则原子应用 migrations/0001_init.sql
-.\scripts\start-deps.ps1 -Migrate
+脚本会调用 [start-deps.ps1](../scripts/start-deps.ps1)，保留数据库容器 `runledger-pg16` 和数据卷 `runledger_pgdata`。另一个容器 `runledger-docker-proxy` 把 Docker API 转发到 `127.0.0.1:2375` 供 Testcontainers 使用。该端口能控制本机 Docker，仅在可信开发机上使用。脚本将两个容器设为自动重启；不用时可在未加载 `env.ps1` 的新终端执行 `docker stop runledger-docker-proxy runledger-pg16`。
 
-# 已有 schema 时再运行 -Migrate 会跳过并提示，不会破坏数据
+运行 Java 测试：
+
+```powershell
 .\scripts\start-deps.ps1
-```
-
-也可以不通过 `-File` 方式：
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-deps.ps1 -Migrate
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-env.ps1
-```
-
-### 2.2 加载 Java/Maven/DB 环境变量
-
-```powershell
-# 必须用点（dot-source）才会进入当前 shell
 . .\scripts\env.ps1
-
-# 等效的 Bypass 会话（交互式）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -Command ". .\scripts\env.ps1"
+.\mvnw.cmd -B -ntp clean test
 ```
 
-`env.ps1` 设置：
+若 JDK 选择错误，先将 `RL_JAVA_HOME` 指向 JDK 25 安装目录。Linux 上使用 JDK 25 和可访问的 Docker daemon，直接执行 `./mvnw -B -ntp clean test`。测试通过 Testcontainers 创建自己的数据库，不需要手动导入 SQL。
 
-- `JAVA_HOME` / `PATH`：优先 JDK 25；找不到时 fallback 到 JDK 27/21 并给出警告；
-- `MAVEN_USER_HOME=<repo>\.m2`（Maven Wrapper 分发缓存也落在项目内）；
-- `DOCKER_HOST=tcp://127.0.0.1:2375`（仅当调用环境尚未设置 `DOCKER_HOST` 时；供 Testcontainers 与 Docker CLI 走本地桥接）；
-- `SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:55432/runledger`、`SPRING_DATASOURCE_USERNAME=runledger`、`SPRING_DATASOURCE_PASSWORD=runledger`；
-- `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD` 与 `RL_DB_*`。
+## 启动 Compose 服务
 
-### 2.3 检查环境
+[Compose 配置](../docker-compose.yml) 会启动 PostgreSQL、网关和 Prometheus。它包含开发用凭据、示例价目表和初始化策略，端口默认不只绑定回环地址。只在隔离开发环境使用，不要直接暴露到公网。
+
+```sh
+docker compose up --build -d
+docker compose ps
+curl http://localhost:8080/actuator/health
+```
+
+健康状态应为 `UP`。访问 [Prometheus](http://localhost:9090/targets) 检查抓取状态。若另一个数据库已占用端口，在启动前用 `PG_PORT` 指定其他主机端口。`docker compose down` 停止服务并保留数据卷。
+
+## 调用网关
+
+以下 PowerShell 示例针对**首次启动、空数据卷**的 Compose 环境。先通过环境变量提供 `OPENAI_API_KEY`，实际生成可能产生费用。只想运行本地模拟上游时请使用上面的 `run-demo.ps1`。如果已经启动过 Compose，初始化器不会覆盖已有租户的上游配置，也不会重新签发明文密钥。
+
+在首次 `docker compose up` **之前**设置：
 
 ```powershell
-.\scripts\check-env.ps1
+$env:RUNLEDGER_ADMIN_OPERATOR_TOKEN = [guid]::NewGuid().ToString('N')
+$env:RUNLEDGER_DEV_SEED_OUTPUT_FILE = '/tmp/runledger-dev.env'
+docker compose up --build -d
 ```
 
-2026-12-19 实际运行结果：
-
-- `[OK] JDK 25 active`（Temurin 25.0.5.1）
-- `[OK] Maven 3.10.2 via wrapper, running on Java 25`
-- `[OK] Docker 29.5.2`
-- `[OK] container runledger-pg16 is running` + `PostgreSQL 16.16`
-- `[OK] M0 schema present (17 tables)`
-
-### 2.4 psql 与连接
+等待网关就绪。初始化器在容器内写入开发密钥，以下命令只取编排器密钥，不把它打印到终端。不要把密钥文件提交到仓库。
 
 ```powershell
-docker exec -it runledger-pg16 psql -U runledger -d runledger
-# 或
-docker exec -it runledger-pg16 psql -U runledger -d runledger -c "\dt"
+$base = 'http://localhost:8080/v1'
+$line = docker compose exec -T runledger cat /tmp/runledger-dev.env |
+    Where-Object { $_ -like 'ORCHESTRATOR_API_KEY=*' }
+if (-not $line) { throw '未找到首次初始化生成的编排器密钥' }
+$auth = @{ Authorization = "Bearer $($line.Split('=', 2)[1])" }
+$runBody = @{
+    agent = 'quickstart'
+    budget = @{ limit_micros = 100000; currency = 'USD' }
+    limits = @{ max_steps = 3; deadline_seconds = 300 }
+    routing = @{ alias = 'demo-agent' }
+    mint_run_scoped_key = $true
+} | ConvertTo-Json -Depth 4
+$run = Invoke-RestMethod -Method Post -Uri "$base/runs" -Headers $auth `
+    -ContentType 'application/json' -Body $runBody
 ```
 
-JDBC URL（已写入环境变量）：
-
-```text
-jdbc:postgresql://localhost:55432/runledger
-```
-
-## 3. M0 Schema 行为与 M1 验证
-
-1. **迁移可原子执行**：空 schema 下 `psql -v ON_ERROR_STOP=1 -1 -f migrations/0001_init.sql` 成功；得到 17 张表。
-2. **10 项负向冒烟测试全部按预期失败**（用最小夹具验证后已清空夹具，数据库现在是干净 schema + 空表）：
-   - 无上限账户原地改为有限额 → 触发器拒绝（`budget account tracked mode is immutable`）；
-   - 已关闭账户重开 → 触发器拒绝；
-   - `ledger_entries` UPDATE → append-only 触发器拒绝；
-   - `price_books` UPDATE → 不可变触发器拒绝；
-   - 活跃 Attempt 清空 lease → CHECK 拒绝；
-   - 同 Step 插入第二个活跃 Attempt → 部分唯一索引拒绝；
-   - run-scoped key 带 `runs:create` → CHECK 拒绝；
-   - `loop_blocked_at` 非空但 `loop_suspected_at` 为空 → CHECK 拒绝；
-   - capture 密文超过 4 MiB + 64 B → CHECK 拒绝；
-   - `state='in_progress'` 但 `completed_at` 非空 → CHECK 拒绝。
-3. 本地 dev 库已通过真实应用启动由 Flyway 应用 V1+V2（`flyway_schema_history` 两条成功记录，18 张表含历史表），可用于直接运行 `RunLedgerApplication`；M1 集成测试仍使用独立 Testcontainers `postgres:16-alpine` 实例，不污染 dev 数据。
-
-### 3.1 M1 已实现并验证（2026-12-19）
-
-M1 工程已落地（`Spring Boot 4.2.0` / Java 25 / Maven Wrapper 3.10.2），并完成以下实跑验证：
-
-- `mvnw.cmd -B -ntp clean test`：**47 tests，0 failures / 0 errors**（Flyway 3、ErrorResponses 3、C10b SDK 4、协议内核 11、SSE 单元 11、SSE jqwik 1、真实 Tomcat harness + C4 探针 14）。
-- `maven-enforcer-plugin` 校验 JDK ≥ 25 通过；Spring Boot/Tomcat 在随机端口真实启动；**Flyway** 将 V1 + V2 应用到 Testcontainers PostgreSQL 16（17 张应用表 + Flyway 历史表）。
-- **C4 延迟提交探针**：裸 socket 证明首个语义事件前网关没有发出任何 HTTP 字节；上游 prelude 后 EOF → 502 JSON；prelude 事件数超过 64 / 字节数超过 256 KiB → 502 `prelude_limit_exceeded`；空内容 `[DONE]` 在终态提交；refusal delta 立即提交；提交后 EOF → 200 SSE + 流内错误且无 `[DONE]`。
-- **请求/响应边界**：请求体 > 10 MiB → 413；非流式上游响应 > 16 MiB → 502；流式客户端未请求 `stream_options.include_usage` 时，网关向上游注入 `include_usage=true` 但对客户端隐藏合成的 usage-only chunk；客户端写断连与上游读失败已分开处理。
-- **C10 差分**：直连上游与经网关的 SSE 事件 data 序列逐条一致；文本、reasoning、tool_calls（含分片 arguments）、finish_reason、usage 重建一致。
-- **OpenAI Java SDK 5.10.0** 经真实 harness 完成 non-stream、stream、工具调用；C10b 验证 SDK 默认重试 409、遵循 `x-should-retry: false/true`、402 不重试（含“裸 409 会被重试”的负向对照）。
-- Harness 默认关闭（`runledger.m1.protocol-harness.enabled=false`）；当前测试通过属性开启，数据面完整鉴权/账本接入属于 M2/M3。
-
-> 说明：Testcontainers 2.0.5 在 Windows 的 Npipe 探测与 Docker Desktop 29 的 `dockerDesktopLinuxEngine` 不兼容；`runledger-docker-proxy` 本地桥接是已采用的 workaround。真实 Linux/CI 环境仍可直接使用原生 Docker socket，届时无需设置 `DOCKER_HOST`。
-
-## 4. 常用维护命令
+编排器保留 `$auth`，只向 Agent 交付本次 Run 的凭据。相同请求重试时复用原键；新一步必须生成新键。
 
 ```powershell
-# 查看容器日志/状态
-docker ps -a --filter name=runledger-pg16
-docker logs --tail 50 runledger-pg16
-
-# 重置本地 schema（仅 dev，会丢数据）
-docker exec runledger-pg16 psql -U runledger -d runledger -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
-.\scripts\start-deps.ps1 -Migrate
-
-# 停止/启动容器（保留数据卷）
-docker stop runledger-pg16
-docker start runledger-pg16
-
-# 彻底删除（含数据卷；谨慎）
-docker rm -f runledger-pg16
-docker volume rm runledger_pgdata
+$headers = @{
+    Authorization = "Bearer $($run.run_scoped_key)"
+    'X-Run-Id' = $run.id
+    'Idempotency-Key' = [guid]::NewGuid().ToString('N')
+}
+$chat = @{
+    model = 'demo-agent'
+    stream = $false
+    max_tokens = 64
+    messages = @(@{ role = 'user'; content = 'Reply with OK.' })
+} | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post -Uri "$base/chat/completions" -Headers $headers `
+    -ContentType 'application/json' -Body $chat
+Invoke-RestMethod -Uri "$base/runs/$($run.id)/steps" -Headers $auth
+Invoke-RestMethod -Uri "$base/runs/$($run.id)/ledger" -Headers $auth
+Invoke-RestMethod -Method Post -Uri "$base/runs/$($run.id)/complete" -Headers $auth
 ```
 
-## 5. 环境注意事项
-
-- **执行策略**：本机 PowerShell 默认阻止未签名 `.ps1`；脚本通过 `powershell.exe -ExecutionPolicy Bypass -File ...` 或当前进程 `Set-ExecutionPolicy -Scope Process Bypass` 运行。不要为此永久降低系统策略。
-- **沙箱**：某些 agent 沙箱无法访问 Docker 命名管道；`check-env.ps1`/`start-deps.ps1` 需在普通用户 PowerShell 或带 Docker 访问权限的 shell 中运行。本文档中的验证是在有 Docker 访问权限下执行的。
-- **Maven 仓库**：`.mvn/maven.config` 将 `maven.repo.local` 设为相对路径 `.m2/repository`，所以请在项目根目录运行 `mvnw`；`.m2/` 已在 `.gitignore` 中。
-- **Maven Wrapper**：`MAVEN_USER_HOME` 指向项目 `.m2`，wrapper 分发包已在其中；如果删除了 `.m2/wrapper`，wrapper 会从 Maven Central 重新下载（已验证网络可达）。
-- **Docker 自动启动**：没有修改 Docker Desktop 的全局 AutoStart 设置；但容器设置了 `--restart unless-stopped`。机器重启后若 daemon 未运行，执行一次 `start-deps.ps1` 即可；该脚本也会恢复 `runledger-docker-proxy`。Docker Desktop 可能在一段时间空闲后退出，若 `mvnw test` 报 Testcontainers 找不到 Docker，先运行 `start-deps.ps1` 并重新 dot-source `env.ps1`。
-- **Testcontainers 运行方式**：需要先运行 `scripts/start-deps.ps1`（启动桥接容器），再在已加载 `env.ps1` 的 shell 中运行 `.\mvnw.cmd test`，否则测试 JVM 拿不到 `DOCKER_HOST=tcp://127.0.0.1:2375`。
-- **JDK 选择**：JDK 27 在本机已安装且晚于 25，但 ADR-0011 目标是 25 LTS；如果安装/配置 JDK 25 后仍显示别的版本，先执行 `. .\scripts\env.ps1` 再运行命令（新开的终端也要重新 dot-source）。
-- **M0 DDL 与 Flyway**：M1 已将 M0 DDL 原样纳入 `src/main/resources/db/migration/V1__init.sql`；`migrations/0001_init.sql` 保留为 M0 契约快照，后续 schema 变更必须新增 Flyway 版本迁移，不要修改已应用迁移。
+查看 `reconciliation.matches` 确认逐笔重建的金额与账户一致。这里的金额来自开发价目表，不代表供应商发票。需要中途终止时使用 `POST /v1/runs/{id}/cancel`，关闭客户端连接并不等价于取消。

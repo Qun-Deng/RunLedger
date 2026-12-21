@@ -1,12 +1,12 @@
-# Migrations
+# 数据库迁移
 
-- `0001_init.sql` is the **M0 canonical Core v1 schema** (PostgreSQL 16+; 17 tables). It is frozen as the M0 contract snapshot.
-- It contains no `BEGIN`/`COMMIT`; run it atomically:
+应用启动时由 Flyway 按顺序应用 [运行时迁移](../src/main/resources/db/migration/)。新环境使用空的 PostgreSQL 16 数据库即可，**不要先手工导入 SQL**。
 
-  ```bash
-  psql -v ON_ERROR_STOP=1 -1 -f migrations/0001_init.sql
-  ```
+| 版本 | 内容 |
+| --- | --- |
+| [V1](../src/main/resources/db/migration/V1__init.sql) | 初始表、约束与账本不可变触发器 |
+| [V2](../src/main/resources/db/migration/V2__steps_completed_at_terminal_only.sql) | 限制 Step 的完成时间只能出现在终态 |
+| [V3](../src/main/resources/db/migration/V3__runs_idle_ttl_seconds.sql) | Run 空闲超时 |
+| [V4](../src/main/resources/db/migration/V4__api_keys_admin_scopes.sql) | 限制 Run 专用密钥的管理权限 |
 
-- **Runtime migrations (M1+)** live under `src/main/resources/db/migration/` and are owned by Flyway: `V1__init.sql` (M0 DDL) and `V2__steps_completed_at_terminal_only.sql` (Step `in_progress`/`retryable_failed` require `completed_at IS NULL`; terminal states require it non-null). Do not edit an applied migration; add a new version instead.
-- **Verified on PostgreSQL 16.16 (2026-12-19)**: V1+V2 apply on PostgreSQL 16 Testcontainers instances; 47 tests pass (Flyway 3, ErrorResponses 3, C10b SDK 4, protocol kernel 11, SSE unit 11, SSE jqwik 1, real-Tomcat harness/C4 14). Future schema changes must be new versioned migrations. See `docs/05-environment.md`.
-- Business invariants not expressible as simple CHECK constraints (lock order, admission cap, ledger effects) are defined in `docs/adr/` — see ADR-0001/0002/0004/0005/0008.
+此目录的 [0001_init.sql](0001_init.sql) 是初始结构快照，保留给开发脚本的显式 `-Migrate` 模式，不能代替完整的 Flyway 版本链。变更结构时追加新版本，不要修改已应用的迁移。

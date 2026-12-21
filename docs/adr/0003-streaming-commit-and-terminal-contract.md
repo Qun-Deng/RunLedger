@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-19
-- Related: `docs/02-first-principles-and-design.md` §6.4, §6.6
+- Related: [请求生命周期](../architecture.md)
 
 ## Context
 

@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-19
-- Related: ADR-0004, ADR-0008, `docs/02-first-principles-and-design.md` §6.9
+- Related: ADR-0004, ADR-0008, [请求生命周期](../architecture.md)
 
 ## Context
 

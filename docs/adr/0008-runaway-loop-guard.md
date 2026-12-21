@@ -2,7 +2,7 @@
 
 - Status: Accepted (Core v1 minimal)
 - Date: 2026-12-19
-- Related: ADR-0001, ADR-0004, `docs/02-first-principles-and-design.md` §6.10
+- Related: ADR-0001, ADR-0004, [请求生命周期](../architecture.md)
 
 ## Context
 

@@ -877,9 +877,8 @@ public class LedgerService {
     }
 
     /**
-     * Reconciles an orphan {@code steps.state = 'in_progress'} row that has zero active attempts
-     * (P1-2, docs/02 §6.3.2): guarantees a Step can never stay stuck in {@code in_progress} after
-     * a crash between Attempt transitions.
+     * Reconciles an {@code in_progress} Step left without an active Attempt
+     * by a crash between Attempt transitions.
      */
     public boolean reconcileOrphanInProgressStep(UUID runId, UUID stepId) {
         return Boolean.TRUE.equals(executeWithDeadlockRetry(() -> tx.execute(status -> {

@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-19
-- Related: ADR-0002, ADR-0005, `docs/02-first-principles-and-design.md` §6.2.1
+- Related: ADR-0002, ADR-0005, [请求生命周期](../architecture.md)
 
 ## Context
 
@@ -15,14 +15,14 @@
    - `out_req = client max_tokens/max_completion_tokens`；缺省用 `policy.default_max_output_tokens`（默认 **2048**）；超过 `policy.max_output_tokens_cap`（默认 **8192**）→ 400。不再“不传就回退到模型最大输出”。
    - `p_in_max = max(input, 可能适用的 cache_write 单价)`；`p_out = output`（v1 OpenAI Chat profile 声明 output cap 覆盖推理 token）。
    - `reserve = ceil(in_bound*p_in_max/1e6) + ceil(out_eff*p_out/1e6) + fixed_margin`；`out_eff = out_req` 除非 clamp 触发。
-2. **量化 ADR（写进面试）**：80K 输入、90% 缓存读、非缓存/写 $3.75/M、缓存读 $0.30/M、输出 $15/M、`max_tokens=8192`、实际输出 300：
+2. **预留与实扣示例**：80K 输入、90% 缓存读、非缓存/写 $3.75/M、缓存读 $0.30/M、输出 $15/M、`max_tokens=8192`、实际输出 300：
    - 预留 `80,000×$3.75/M + 8,192×$15/M = $0.42288`；
    - 实际 `72,000×$0.30/M + 8,000×$3.75/M + 300×$15/M = $0.0561`；
    - 约 **7.5×** 放大（不是 14×）；即使 `max_tokens` 降到 2048，预留仍约 $0.331——**主要虚高来自输入预留，clamp 输出只能缓解**。这是硬上限的固有代价，不偷偷按缓存命中预留。
 3. **默认策略**：`default_max_output_tokens=2048`、`max_output_tokens_cap=8192`、`min_output_tokens=256`、`allow_output_clamp=false`。
 4. **opt-in `allow_output_clamp`（Core v1）**：
    - 触发：按 `out_req` 预留失败（任一绑定账户余额不足），但为同一请求按 `min_output_tokens` 计算的预留可被所有绑定账户满足。
-   - 行为：同一事务中把 `out_eff` 降到可负担的最大输出（对绑定账户的最小 headroom 取整），将 `out_eff` 注入上游；响应头 `X-RunLedger-Output-Clamped: true`、`X-RunLedger-Effective-Max-Output: N`；Step/Attempt 记录 `requested_max_output_tokens`/`effective_max_output_tokens`（DDL 可后补列，或写 `run_events`/payload；M0 可将其放入 attempt usage/metadata）。
+   - 行为：在同一事务中把 `out_eff` 降到所有绑定账户都可负担的最大输出，向上游传递调整后的值。通过 `X-RunLedger-Output-Clamped: true` 和 `X-RunLedger-Effective-Max-Output: N` 告知客户端。Attempt 记录 `requested_max_output_tokens` 与 `effective_max_output_tokens`。
    - 若连 `min_output_tokens` 都不可负担 → 402 `run_budget_exceeded`；若输入预留本身超过 headroom → 402（clamp 无济于事）。
    - **默认关闭**：关闭时超额直接 402；不允许静默降低输出上限。
    - 实现：clamp 路径使用“同事务按固定顺序锁定绑定账户 → 读余额 → 计算可负担输出 → 精确更新”；非 clamp 路径继续用条件 UPDATE `reserve-if-fits`。Run 锁内不得做 tokenizer 计算/DB 价格查询/网络调用；价格/上界在事务前算好或来自内存快照。

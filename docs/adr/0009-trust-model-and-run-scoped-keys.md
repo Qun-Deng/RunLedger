@@ -2,11 +2,11 @@
 
 - Status: Accepted
 - Date: 2026-12-19
-- Related: ADR-0002, `docs/02-first-principles-and-design.md` §2.4
+- Related: ADR-0002, [请求生命周期](../architecture.md)
 
 ## Context
 
-Run 级预算对“被委托的那次执行”是硬的，但任何拥有 `runs:create` 的 key 都可以开新 Run。若把 Run 预算宣传成不可绕过的安全边界，面试官一句“Agent 再开一个 Run 呢？”就会击穿。另一面，Agent 进程常暴露在不可信输入（prompt injection）下，不应持有创建/放宽 Run 的权限。
+拥有 `runs:create` 的主体可以新建 Run，因此单次 Run 的额度不能约束跨任务总消费。Agent 可能处理不可信输入，只应获得绑定当前 Run 的权限。
 
 ## Decision
 
